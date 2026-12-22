@@ -30,6 +30,21 @@ def check(name, cond):
         print("FAIL", name)
 
 
+def make_wav(path, freq, seconds):
+    import math
+    import struct
+    import wave
+    rate = 22050
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        frames = b"".join(
+            struct.pack("<h", int(8000 * math.sin(2 * math.pi * freq * i / rate)))
+            for i in range(rate * seconds))
+        w.writeframes(frames)
+
+
 def make_fixtures(root):
     music = os.path.join(root, "music")
     os.makedirs(os.path.join(music, "sub"))
@@ -52,13 +67,25 @@ def make_fixtures(root):
     ]
     from mutagen.id3 import APIC, ID3, TALB, TCON, TIT2, TPE1, TRCK, USLT
     paths = []
+    have_ffmpeg = shutil.which("ffmpeg") is not None
     for name, freq, tags in specs:
+        if not have_ffmpeg:
+            # من غير ffmpeg (زي GitHub Actions على ويندوز) نولّد WAV
+            # بنفس التاجز؛ الاختبارات بتقيس القراءة مش صيغة الملف.
+            name = name[:-4] + ".wav"
         path = os.path.join(music, name)
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
-             "-i", "sine=frequency=%d:duration=2" % freq,
-             "-codec:a", "libmp3lame", path], check=True)
-        id3 = ID3(path)
+        if have_ffmpeg:
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                 "-i", "sine=frequency=%d:duration=2" % freq,
+                 "-codec:a", "libmp3lame", path], check=True)
+            id3 = ID3(path)
+        else:
+            make_wav(path, freq, 2)
+            from mutagen.wave import WAVE
+            audio = WAVE(path)
+            audio.add_tags()
+            id3 = audio.tags
         id3["TIT2"] = TIT2(encoding=3, text=tags["title"])
         id3["TPE1"] = TPE1(encoding=3, text=tags["artist"])
         id3["TALB"] = TALB(encoding=3, text=tags["album"])
@@ -69,12 +96,18 @@ def make_fixtures(root):
                                     text=tags["lyrics"])
         id3["APIC"] = APIC(encoding=3, mime="image/png", type=3,
                            desc="cover", data=cover)
-        id3.save(path)
+        if have_ffmpeg:
+            id3.save(path)
+        else:
+            audio.save()
         paths.append(os.path.abspath(path))
 
     wav = os.path.join(music, "tone.wav")
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
-                    "-i", "sine=frequency=330:duration=1", wav], check=True)
+    if have_ffmpeg:
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "sine=frequency=330:duration=1", wav], check=True)
+    else:
+        make_wav(wav, 330, 1)
 
     with open(os.path.join(music, "broken.mp3"), "w") as f:
         f.write("ده مش ملف صوت أصلاً")
