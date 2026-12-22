@@ -180,6 +180,82 @@ def dominant_color(image_bytes, fallback=(24, 119, 242)):
         return fallback
 
 
+
+def write_tags(path, fields):
+    """يكتب title/artist/album/genre/year/track_no/lyrics في ملف الصوت
+    حسب صيغته (ID3 أو Vorbis أو MP4 أو ASF). الحقول الفاضية بتتمسح."""
+    from mutagen import File as MutagenFile
+    audio = MutagenFile(path)
+    if audio is None:
+        raise ValueError("مش ملف صوت معروف: %s" % path)
+    if audio.tags is None:
+        audio.add_tags()
+    tags = audio.tags
+    module = type(tags).__module__
+
+    def put(key, value):
+        if value in (None, ""):
+            try:
+                del tags[key]
+            except Exception:
+                pass
+        else:
+            tags[key] = value
+
+    title = fields.get("title", "")
+    artist = fields.get("artist", "")
+    album = fields.get("album", "")
+    genre = fields.get("genre", "")
+    year = str(fields.get("year") or "")
+    track_no = str(fields.get("track_no") or "")
+    lyrics = fields.get("lyrics", "")
+
+    if "id3" in module or "wave" in module or "aiff" in module:
+        from mutagen.id3 import (TALB, TCON, TDRC, TIT2, TPE1, TRCK,
+                                 USLT)
+        frames = {"TIT2": TIT2(encoding=3, text=title),
+                  "TPE1": TPE1(encoding=3, text=artist),
+                  "TALB": TALB(encoding=3, text=album),
+                  "TCON": TCON(encoding=3, text=genre),
+                  "TDRC": TDRC(encoding=3, text=year),
+                  "TRCK": TRCK(encoding=3, text=track_no)}
+        values = {"TIT2": title, "TPE1": artist, "TALB": album,
+                  "TCON": genre, "TDRC": year, "TRCK": track_no}
+        for key, frame in frames.items():
+            put(key, frame if values[key] else "")
+        for key in list(tags.keys()):
+            if str(key).startswith("USLT"):
+                del tags[key]
+        if lyrics:
+            tags["USLT::ara"] = USLT(encoding=3, lang="ara", desc="",
+                                      text=lyrics)
+    elif "mp4" in module:
+        put("\xa9nam", [title] if title else "")
+        put("\xa9ART", [artist] if artist else "")
+        put("\xa9alb", [album] if album else "")
+        put("\xa9gen", [genre] if genre else "")
+        put("\xa9day", [year] if year else "")
+        put("trkn", [(int(track_no), 0)] if track_no.isdigit() else "")
+        put("\xa9lyr", [lyrics] if lyrics else "")
+    elif "asf" in module:
+        put("Title", title)
+        put("Author", artist)
+        put("WM/AlbumTitle", album)
+        put("WM/Genre", genre)
+        put("WM/Year", year)
+        put("WM/TrackNumber", track_no)
+        put("WM/Lyrics", lyrics)
+    else:  # Vorbis comment: flac/ogg/opus
+        put("title", [title] if title else "")
+        put("artist", [artist] if artist else "")
+        put("album", [album] if album else "")
+        put("genre", [genre] if genre else "")
+        put("date", [year] if year else "")
+        put("tracknumber", [track_no] if track_no else "")
+        put("lyrics", [lyrics] if lyrics else "")
+    audio.save()
+
+
 class Library:
     """قاعدة بيانات المكتبة والبلاي ليست والإعدادات (SQLite)."""
 
@@ -206,6 +282,13 @@ class Library:
             playlist_id INTEGER, path TEXT, position INTEGER,
             PRIMARY KEY(playlist_id, path));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS downloads(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT, title TEXT,
+            channel TEXT, kind TEXT, quality TEXT, ext TEXT, size INTEGER,
+            path TEXT, thumbnail TEXT, status TEXT, created_at REAL);
+        CREATE TABLE IF NOT EXISTS followed_channels(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, url TEXT UNIQUE,
+            last_video_id TEXT DEFAULT '', added_at REAL);
         """)
         c.commit()
 
@@ -231,15 +314,24 @@ class Library:
         self.conn.commit()
 
     # ---------- فحص ----------
-    def scan_folders(self, folders, progress=None):
+    def scan_folders(self, folders, progress=None, excluded=None):
         """يفحص الفولدرات recursively، يحدّث المكتبة، يشيل المحذوف.
         بيرجع dict فيه added/updated/removed/errors (قائمة مسارات بايظة)."""
         seen = set()
         errors = []
         added = updated = 0
         files = []
+        excluded_abs = [os.path.abspath(e) for e in (excluded or [])]
+        def _excluded(path):
+            apath = os.path.abspath(path)
+            return any(apath == e or apath.startswith(e + os.sep)
+                       for e in excluded_abs)
         for folder in folders:
-            for root, _dirs, names in os.walk(folder):
+            if _excluded(folder):
+                continue
+            for root, dirs, names in os.walk(folder):
+                dirs[:] = [d for d in dirs
+                           if not _excluded(os.path.join(root, d))]
                 for name in names:
                     if os.path.splitext(name)[1].lower() in AUDIO_EXTS:
                         files.append(os.path.join(root, name))
@@ -286,9 +378,9 @@ class Library:
         for path in list(existing):
             # نشيل بس اللي كان جوه فولدرات الفحص الحالية واختفى،
             # عشان فحص فولدر واحد ما يمسحش مكتبة فولدرات تانية.
-            if path not in seen and any(
+            if path not in seen and (any(
                     path.startswith(os.path.abspath(f) + os.sep)
-                    for f in folders):
+                    for f in folders) or _excluded(path)):
                 self.conn.execute("DELETE FROM tracks WHERE path=?", (path,))
                 self.conn.execute(
                     "DELETE FROM playlist_items WHERE path=?", (path,))
@@ -425,6 +517,74 @@ class Library:
                 "UPDATE playlist_items SET position=? "
                 "WHERE playlist_id=? AND path=?", (pos, playlist_id, p))
         self.conn.commit()
+
+    # ---------- تنزيلات وقنوات متابَعة ----------
+    def add_download(self, record):
+        cur = self.conn.execute(
+            "INSERT INTO downloads(url,title,channel,kind,quality,ext,"
+            "size,path,thumbnail,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (record.get("url", ""), record.get("title", ""),
+             record.get("channel", ""), record.get("kind", ""),
+             record.get("quality", ""), record.get("ext", ""),
+             int(record.get("size") or 0), record.get("path", ""),
+             record.get("thumbnail", ""), record.get("status", "done"),
+             record.get("created_at") or time.time()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def downloads(self, limit=200):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM downloads ORDER BY created_at DESC LIMIT ?",
+            (limit,))]
+
+    def delete_download(self, download_id):
+        self.conn.execute("DELETE FROM downloads WHERE id=?", (download_id,))
+        self.conn.commit()
+
+    def clear_downloads(self):
+        self.conn.execute("DELETE FROM downloads")
+        self.conn.commit()
+
+    def followed_channels(self):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM followed_channels ORDER BY added_at")]
+
+    def add_channel(self, name, url):
+        self.conn.execute(
+            "INSERT OR IGNORE INTO followed_channels(name,url,added_at) "
+            "VALUES(?,?,?)", (name or url, url, time.time()))
+        self.conn.commit()
+
+    def delete_channel(self, channel_id):
+        self.conn.execute("DELETE FROM followed_channels WHERE id=?",
+                          (channel_id,))
+        self.conn.commit()
+
+    def set_channel_last_video(self, channel_id, video_id):
+        self.conn.execute(
+            "UPDATE followed_channels SET last_video_id=? WHERE id=?",
+            (video_id, channel_id))
+        self.conn.commit()
+
+    # ---------- تعديل تاجز ----------
+    def update_track_tags(self, path, fields):
+        """يكتب التاجز في الملف نفسه ويحدّث صف المكتبة."""
+        write_tags(path, fields)
+        info = read_tags(path)
+        self.conn.execute(
+            "UPDATE tracks SET title=?,artist=?,album=?,genre=?,year=?,"
+            "track_no=?,lyrics=? WHERE path=?",
+            (info["title"], info["artist"], info["album"], info["genre"],
+             info["year"], info["track_no"], info["lyrics"], path))
+        self.conn.commit()
+        return self.track(path)
+
+    def playlist_from_folder(self, folder, name=None):
+        tracks = self.tracks_where("folder", os.path.abspath(folder))
+        pid = self.create_playlist(
+            name or os.path.basename(os.path.abspath(folder)) or folder)
+        self.add_to_playlist(pid, [t["path"] for t in tracks])
+        return pid
 
 
 def cover_cache_path(data_dir, track_path):

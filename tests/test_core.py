@@ -109,7 +109,7 @@ def make_fixtures(root):
     else:
         make_wav(wav, 330, 1)
 
-    with open(os.path.join(music, "broken.mp3"), "w") as f:
+    with open(os.path.join(music, "broken.mp3"), "w", encoding="utf-8") as f:
         f.write("ده مش ملف صوت أصلاً")
 
     with open(os.path.join(music, "english.lrc"), "w", encoding="utf-8") as f:
@@ -277,12 +277,195 @@ def test_updater():
           config["baseline"] == UPSTREAM_BASELINE
           and config["upstream_repo"] == "LhacenMed/Sona")
 
+def test_downloader(root):
+    from sona import downloader
+    info = {"title": "فيديو", "formats": [
+        {"format_id": "18", "ext": "mp4", "height": 360, "vcodec": "avc",
+         "acodec": "mp4a", "url": "u18", "filesize": 10 * 1048576},
+        {"format_id": "22", "ext": "mp4", "height": 720, "vcodec": "avc",
+         "acodec": "mp4a", "url": "u22", "filesize": 35 * 1048576},
+        {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc",
+         "acodec": "none", "url": "u137", "filesize": 80 * 1048576},
+        {"format_id": "140", "ext": "m4a", "vcodec": "none",
+         "acodec": "mp4a", "abr": 128, "url": "u140",
+         "filesize": 3 * 1048576},
+        {"format_id": "251", "ext": "webm", "vcodec": "none",
+         "acodec": "opus", "abr": 160, "url": "u251",
+         "filesize": 4 * 1048576},
+    ]}
+    opts = downloader.format_options(info, have_ffmpeg=False)
+    kinds = [o["kind"] for o in opts]
+    check("downloader progressive mp4 first, no merge without ffmpeg",
+          opts[0]["id"] == "22" and opts[0]["height"] == 720
+          and "video_merge" not in kinds and "mp3" not in kinds)
+    check("downloader audio native formats offered",
+          {o["ext"] for o in opts if o["kind"] == "audio"} == {"m4a", "webm"})
+    opts_ff = downloader.format_options(info, have_ffmpeg=True)
+    check("downloader merge+mp3 only with ffmpeg",
+          any(o["kind"] == "video_merge" and o["height"] == 1080
+              for o in opts_ff)
+          and any(o["kind"] == "mp3" for o in opts_ff))
+
+    settings = {"video_dir": os.path.join(root, "vids"),
+                "audio_dir": os.path.join(root, "songs"),
+                "rate_limit_kbps": 500, "proxy": "socks5://127.0.0.1:1080",
+                "subtitles": True, "subtitle_langs": "ar,en",
+                "extra_args": "--retries 3"}
+    ydl_opts = downloader._apply_extra_args(
+        downloader.build_ydl_opts(opts[0], settings))
+    check("downloader opts folders/rate/proxy/subs/extra",
+          ydl_opts["outtmpl"].startswith(settings["video_dir"])
+          and ydl_opts["ratelimit"] == 500 * 1024
+          and ydl_opts["proxy"].startswith("socks5")
+          and ydl_opts["subtitleslangs"] == ["ar", "en"]
+          and ydl_opts["retries"] == 3)
+    audio_opts = downloader.build_ydl_opts(
+        [o for o in opts if o["kind"] == "audio"][0], settings)
+    check("downloader audio goes to audio folder",
+          audio_opts["outtmpl"].startswith(settings["audio_dir"]))
+    try:
+        downloader.parse_extra_args("--exec rm")
+        forbidden = False
+    except ValueError:
+        forbidden = True
+    check("downloader forbidden extra arg rejected", forbidden)
+    check("downloader extract url from pasted text",
+          downloader.extract_url("شوف ده https://youtu.be/abc حلو")
+          == "https://youtu.be/abc")
+
+    # تحميل محاكى من غير نت: factory بيرجع ملف حقيقي
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def extract_info(self, url, download=True):
+            if not download:
+                return {"id": "x1", "title": "أغنية تجريبية",
+                        "channel": "قناة", "duration": 200,
+                        "thumbnail": "", "webpage_url": url,
+                        "formats": info["formats"]}
+            folder = os.path.dirname(self.opts["outtmpl"])
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, "أغنية تجريبية.m4a")
+            with open(path, "wb") as f:
+                f.write(b"fake-audio")
+            return {"title": "أغنية تجريبية",
+                    "requested_downloads": [{"filepath": path}]}
+    fetched = downloader.fetch_info("https://youtu.be/x1",
+                                    ydl_factory=FakeYDL)
+    check("downloader fetch info mocked",
+          fetched["title"] == "أغنية تجريبية"
+          and fetched["channel"] == "قناة")
+    audio_choice = [o for o in opts if o["kind"] == "audio"][0]
+    path = downloader.download("https://youtu.be/x1", audio_choice,
+                               settings, ydl_factory=FakeYDL)
+    check("downloader download mocked file exists", os.path.isfile(path))
+
+
+def test_library_extras(root, music, paths):
+    from sona import backup as backup_mod
+    from sona import online_lyrics
+    data = os.path.join(root, "data2")
+    library = Library(data_dir=data)
+    library.scan_folders([music])
+    # استبعاد فولدر
+    sub = os.path.join(music, "sub")
+    result = library.scan_folders([music], excluded=[sub])
+    check("excluded folder tracks removed",
+          result["removed"] == 1
+          and all("sub" not in t["path"] for t in library.all_tracks()))
+    library.scan_folders([music])
+
+    # سجل تنزيلات وقنوات
+    library.add_download({"url": "https://youtu.be/x", "title": "فيديو",
+                          "channel": "EduScope", "kind": "video",
+                          "quality": "720p MP4", "ext": "mp4",
+                          "size": 35 * 1048576, "path": paths[0]})
+    check("download history stored",
+          len(library.downloads()) == 1
+          and library.downloads()[0]["channel"] == "EduScope")
+    library.add_channel("قناتي", "https://youtube.com/@chan")
+    channels = library.followed_channels()
+    library.set_channel_last_video(channels[0]["id"], "vid9")
+    check("followed channel stored",
+          library.followed_channels()[0]["last_video_id"] == "vid9")
+
+    # تعديل تاجز
+    updated = library.update_track_tags(paths[1], {
+        "title": "عنوان جديد", "artist": "فنان جديد", "album": "ألبوم",
+        "genre": "روك", "year": "2020", "track_no": "7",
+        "lyrics": "كلمات جديدة"})
+    reread = library.track(paths[1])
+    check("tag edit written to file and library",
+          updated["title"] == "عنوان جديد"
+          and reread["artist"] == "فنان جديد"
+          and reread["year"] == 2020 and reread["track_no"] == 7)
+
+    # بلاي ليست من فولدر
+    pid = library.playlist_from_folder(music, "من الفولدر")
+    check("playlist from folder", len(library.playlist_paths(pid)) >= 2)
+
+    # نسخ احتياطي رايح جاي
+    library.set_favorite(paths[0], True)
+    library.record_play(paths[0])
+    library.set_setting("theme", "light")
+    backup_path = os.path.join(root, "backup.zip")
+    backup_mod.export_backup(library, backup_path)
+    other = Library(data_dir=os.path.join(root, "data3"))
+    other.scan_folders([music])
+    summary = backup_mod.import_backup(other, backup_path)
+    check("backup roundtrip playlists/favorites/settings/downloads",
+          summary["playlists"] >= 1 and summary["favorites"] == 1
+          and other.get_setting("theme") == "light"
+          and len(other.downloads()) == 1
+          and len(other.followed_channels()) == 1)
+    check("backup schedule due logic",
+          backup_mod.backup_due(other) is False)
+    other.set_setting("backup_schedule", "daily")
+    other.set_setting("last_backup_at", 0)
+    check("backup daily due when never backed up",
+          backup_mod.backup_due(other) is True)
+
+    # كلمات أونلاين بمحاكاة
+    def fake_fetch(url):
+        return [
+            {"trackName": "Song", "artistName": "Artist", "duration": 200,
+             "syncedLyrics": "[00:01.00]سطر متزامن", "plainLyrics": "سطر"},
+            {"trackName": "Other", "artistName": "X", "duration": 90,
+             "syncedLyrics": "", "plainLyrics": "غيره"}]
+    found = online_lyrics.search_lyrics("Song", "Artist", duration=200,
+                                        fetch=fake_fetch)
+    check("online lyrics picks synced best match",
+          found and "متزامن" in found["synced"])
+    check("online lyrics network failure silent",
+          online_lyrics.search_lyrics(
+              "Song", fetch=lambda u: (_ for _ in ()).throw(OSError()))
+          is None)
+
+    # TTML وQRC
+    from sona import lyrics as lyr_mod
+    ttml = ('<tt xmlns="http://www.w3.org/ns/ttml"><body><div>'
+            '<p begin="00:00:01.500">سطر أول</p>'
+            '<p begin="00:00:03.000">سطر تاني</p></div></body></tt>')
+    check("ttml lyrics parsed",
+          lyr_mod.parse_ttml(ttml) == [(1500, "سطر أول"), (3000, "سطر تاني")])
+    qrc = "[1000,2000]سطر(1000,500) أول(1500,500)\n[3000,1000]تاني(3000,500)"
+    check("qrc lyrics parsed",
+          lyr_mod.parse_qrc(qrc) == [(1000, "سطر أول"), (3000, "تاني")])
+    library.close()
+    other.close()
+
 
 def main():
     root = tempfile.mkdtemp(prefix="sona-test-")
     try:
         music, paths = test_library(root)
         test_lyrics(music, paths)
+        test_downloader(root)
+        test_library_extras(root, music, paths)
         test_queue()
         test_updater()
     finally:
