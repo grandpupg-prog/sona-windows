@@ -6,7 +6,8 @@ import webbrowser
 
 from PySide6.QtCore import (QFileSystemWatcher, QObject, Qt, QThread,
                             QTimer, QUrl, Signal)
-from PySide6.QtGui import QAction, QColor, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import (QAction, QColor, QIcon, QKeySequence,
+                           QPainter, QPixmap, QShortcut)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -15,7 +16,8 @@ from PySide6.QtWidgets import (
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
     QPushButton, QScrollArea, QSlider, QSplitter, QStackedWidget,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QStyle, QSystemTrayIcon, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from . import APP_NAME, UPSTREAM_BASELINE, UPSTREAM_REPO, VERSION
@@ -23,8 +25,8 @@ from . import applog
 from . import backup as backup_mod
 from . import downloader
 from . import library as lib
-from . import lyrics as lyr
-from . import m3u, online_lyrics, updater
+from . import (hotkeys, m3u, paths, selfupdate,
+               themes, updater)
 from .queue import REPEAT_LABELS, PlayQueue
 
 SORT_OPTIONS = [
@@ -162,15 +164,17 @@ class FfmpegWorker(QThread):
     done = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, ffmpeg_dir=""):
         super().__init__()
         self.data_dir = data_dir
+        self.ffmpeg_dir = ffmpeg_dir
 
     def run(self):
         try:
             path = downloader.download_ffmpeg(
                 progress_hook=lambda pct, text: self.progress.emit(pct, text),
-                data_dir=self.data_dir)
+                data_dir=self.data_dir,
+                ffmpeg_dir=self.ffmpeg_dir or None)
             self.done.emit(path)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -209,22 +213,154 @@ class ChannelCheckWorker(QThread):
         self.finished_all.emit(count)
 
 
-class OnlineLyricsWorker(QThread):
-    done = Signal(dict)
-    failed = Signal(str)
+class QueueDownloadWorker(QThread):
+    """شغلانة واحدة من قائمة انتظار التحميل: معلومات -> اختيار صيغة
+    حسب التفضيل -> تحميل."""
+    progress = Signal(int, str)
+    done = Signal(object, str, dict)   # job, path, info
+    failed = Signal(object, str)
 
-    def __init__(self, track):
+    def __init__(self, job, settings, have_ffmpeg):
         super().__init__()
-        self.track = track
+        self.job = job
+        self.settings = settings
+        self.have_ffmpeg = have_ffmpeg
+
+    def _hook(self, status):
+        if status.get("status") == "downloading":
+            total = status.get("total_bytes") or \
+                status.get("total_bytes_estimate") or 0
+            done = status.get("downloaded_bytes") or 0
+            pct = int(done * 100 / total) if total else 0
+            self.progress.emit(pct, "بيحمّل من قائمة الانتظار… %d%%" % pct)
 
     def run(self):
-        result = online_lyrics.search_lyrics(
-            self.track.get("title") or "", self.track.get("artist") or "",
-            self.track.get("album") or "", self.track.get("duration") or 0)
-        if result:
-            self.done.emit(result)
-        else:
-            self.failed.emit("ملقيتش كلمات أونلاين للأغنية دي")
+        try:
+            info = downloader.fetch_info(self.job["url"])
+            options = downloader.format_options(
+                info, have_ffmpeg=self.have_ffmpeg)
+            choice = downloader.choose_option(
+                options, self.job.get("preference"))
+            if not choice:
+                raise ValueError("ملقيتش صيغة مناسبة في اللينك ده")
+            if choice.get("needs_ffmpeg") and not self.have_ffmpeg:
+                # من غير أداة الدمج ننزل لأحسن حاجة جاهزة (360/صوت)
+                ready = [o for o in options if not o.get("needs_ffmpeg")]
+                choice = downloader.choose_option(
+                    ready, self.job.get("preference")) or choice
+            self.job["choice"] = choice
+            path = downloader.download(
+                info.get("webpage_url") or self.job["url"], choice,
+                self.settings, progress_hook=self._hook)
+            self.done.emit(self.job, path, info)
+        except Exception as exc:
+            self.failed.emit(self.job, str(exc))
+
+
+class PlaylistFetchWorker(QThread):
+    done = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, url):
+        super().__init__()
+        self.url = url
+
+    def run(self):
+        try:
+            self.done.emit(downloader.fetch_playlist(self.url))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class SelfUpdateWorker(QThread):
+    """فحص/تنزيل تحديث صغير (كود بس) في الخلفية."""
+    checked = Signal(object)       # update dict أو None
+    staged = Signal(str)           # version
+    failed = Signal(str)
+
+    def __init__(self, mode, update=None, download_root=""):
+        super().__init__()
+        self.mode = mode
+        self.update = update
+        self.download_root = download_root
+
+    def run(self):
+        try:
+            if self.mode == "check":
+                self.checked.emit(selfupdate.check_for_update())
+            else:
+                selfupdate.download_and_stage(
+                    self.update, download_root=self.download_root)
+                self.staged.emit(self.update["version"])
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class StatsChart(QWidget):
+    """رسم أعمدة بسيط لتشغيلات آخر 7 أيام."""
+    def __init__(self):
+        super().__init__()
+        self.per_day = []
+        self.setMinimumHeight(150)
+
+    def set_data(self, per_day):
+        self.per_day = per_day or []
+        self.update()
+
+    def paintEvent(self, _event):
+        if not self.per_day:
+            return
+        painter = QPainter(self)
+        width, height = self.width(), self.height()
+        max_plays = max([d["plays"] for d in self.per_day] + [1])
+        slot = width / max(len(self.per_day), 1)
+        bar_w = min(48, slot * 0.55)
+        accent = self.palette().highlight().color()
+        painter.setPen(self.palette().text().color())
+        for i, day in enumerate(self.per_day):
+            bar_h = (height - 42) * day["plays"] / max_plays
+            x = i * slot + (slot - bar_w) / 2
+            y = height - 24 - bar_h
+            painter.fillRect(int(x), int(y), int(bar_w), int(bar_h), accent)
+            painter.drawText(int(i * slot), height - 6, int(slot), 16,
+                             Qt.AlignCenter, day["day"][5:])
+            painter.drawText(int(i * slot), int(y) - 18, int(slot), 16,
+                             Qt.AlignCenter, str(day["plays"]))
+        painter.end()
+
+
+class MiniPlayer(QWidget):
+    """مشغل مصغر دايماً فوق باقي البرامج."""
+    def __init__(self, window):
+        super().__init__(None, Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.window = window
+        self.setWindowTitle("Sona — مصغر")
+        self.resize(340, 92)
+        layout = QHBoxLayout(self)
+        self.cover = QLabel("🎵")
+        self.cover.setFixedSize(56, 56)
+        self.cover.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.cover)
+        col = QVBoxLayout()
+        self.title = QLabel("مفيش حاجة شغالة")
+        self.title.setWordWrap(True)
+        self.artist = QLabel("")
+        col.addWidget(self.title)
+        col.addWidget(self.artist)
+        layout.addLayout(col, 1)
+        for label, slot in [("⏮", window.play_previous),
+                            ("▶", window.toggle_play),
+                            ("⏭", lambda: window.play_next(auto=False))]:
+            btn = QPushButton(label)
+            btn.clicked.connect(slot)
+            layout.addWidget(btn)
+            if label == "▶":
+                self.play_btn = btn
+
+    def refresh(self, title, artist, playing):
+        self.title.setText(title or "مفيش حاجة شغالة")
+        self.artist.setText(artist or "")
+        self.play_btn.setText("⏸" if playing else "▶")
 
 
 class MainWindow(QMainWindow):
@@ -239,9 +375,6 @@ class MainWindow(QMainWindow):
         self.source_tracks = []        # قبل البحث
         self.current_view = ("tracks", None)
         self.current_playlist_id = None
-        self.lyrics_lines = []
-        self.lyrics_synced = False
-        self._lyric_index = -2
         self._pending_seek = None
         self._sleep_timer = QTimer(self)
         self._sleep_timer.setSingleShot(True)
@@ -254,7 +387,6 @@ class MainWindow(QMainWindow):
         self._ffmpeg_worker = None
         self._pending_after_ffmpeg = None
         self._channel_worker = None
-        self._lyrics_worker = None
         self._dl_info = None
         self._dl_options = []
         self._watcher = QFileSystemWatcher(self)
@@ -280,8 +412,18 @@ class MainWindow(QMainWindow):
             data_dir=self.library.data_dir,
             on_error=lambda msg, path: self._error_bridge.error.emit(
                 msg, path or ""))
+        self.download_queue = downloader.DownloadQueue()
+        self._queue_worker = None
+        self._playlist_worker = None
+        self._selfupdate_worker = None
+        self._pending_selfupdate = None
+        self._tray = None
+        self._mini = None
+        self._hotkeys = None
         self._build_ui()
         self._apply_style()
+        self._setup_tray()
+        self._setup_hotkeys()
         self._restore_settings()
         self.refresh_sidebar()
         self.show_tracks(self.library.all_tracks(), "كل الأغاني")
@@ -362,7 +504,9 @@ class MainWindow(QMainWindow):
                 ("تصدير M3U", self._export_m3u),
                 ("⬆ فوق", lambda: self._move_playlist_item(-1)),
                 ("⬇ تحت", lambda: self._move_playlist_item(1)),
-                ("شيل من البلاي ليست", self._remove_playlist_item)]:
+                ("شيل من البلاي ليست", self._remove_playlist_item),
+                ("⚡ بلاي ليست ذكية", self._new_smart_playlist),
+                ("🔄 حدّث الذكية", self._refresh_smart_playlist)]:
             b = QPushButton(label)
             b.clicked.connect(slot)
             btns.addWidget(b)
@@ -375,6 +519,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._make_downloads_page())
         self.pages.addWidget(self._make_settings_page())
         self.pages.addWidget(self._make_now_page())
+        self.pages.addWidget(self._make_stats_page())
         rl.addWidget(self.pages, 1)
         splitter.addWidget(right)
         splitter.setStretchFactor(1, 1)
@@ -459,7 +604,7 @@ class MainWindow(QMainWindow):
             r.addWidget(pick)
             dl_form.addRow(label, r)
             edit.editingFinished.connect(
-                lambda e=edit, k=key: self.library.set_setting(k, e.text()))
+                lambda e=edit, k=key: self._dl_dir_edited(e, k))
         self.dl_rate = QLineEdit()
         self.dl_rate.setPlaceholderText("فاضي = من غير حد")
         dl_form.addRow("حد السرعة (كيلوبايت/ث)", self.dl_rate)
@@ -529,17 +674,20 @@ class MainWindow(QMainWindow):
         form.addLayout(row)
         form.addWidget(QLabel(
             "النسخة فيها البلاي ليست والمفضلة والسجل والإعدادات وسجل "
-            "التنزيلات والقنوات. مش مشفرة ومفيش Google Drive في "
-            "نسخة الويندوز دي."))
+            "التنزيلات والقنوات. النسخة مش مشفرة بكلمة سر."))
 
         form.addWidget(QLabel("<b>المظهر والتبويبات</b>"))
         row = QHBoxLayout()
         row.addWidget(QLabel("الثيم"))
         self.theme_combo = QComboBox()
-        self.theme_combo.addItem("غامق", "dark")
-        self.theme_combo.addItem("فاتح", "light")
+        for key, label in themes.theme_choices():
+            self.theme_combo.addItem(label, key)
         self.theme_combo.currentIndexChanged.connect(self._theme_changed)
         row.addWidget(self.theme_combo)
+        self.dynamic_accent = QCheckBox("لون مميز من صورة الألبوم")
+        self.dynamic_accent.setChecked(True)
+        self.dynamic_accent.toggled.connect(self._dynamic_accent_toggled)
+        row.addWidget(self.dynamic_accent)
         row.addStretch(1)
         form.addLayout(row)
         self.tab_checks = {}
@@ -555,6 +703,51 @@ class MainWindow(QMainWindow):
             self.tab_checks[key] = check
             tabs_row.addWidget(check)
         form.addLayout(tabs_row)
+
+        form.addWidget(QLabel("<b>المشغل المصغر والتراي والاختصارات</b>"))
+        row = QHBoxLayout()
+        mini_btn = QPushButton("🗔 افتح المشغل المصغر (دايماً فوق)")
+        mini_btn.clicked.connect(self.toggle_mini_player)
+        row.addWidget(mini_btn)
+        row.addStretch(1)
+        form.addLayout(row)
+        self.minimize_tray = QCheckBox(
+            "التصغير يروح لشريط المهام جنب الساعة (التراي)")
+        self.minimize_tray.toggled.connect(
+            lambda on: self.library.set_setting("minimize_to_tray", on))
+        form.addWidget(self.minimize_tray)
+        self.close_tray = QCheckBox(
+            "القفل يخفي البرنامج في التراي بدل ما يقفل خالص")
+        self.close_tray.toggled.connect(
+            lambda on: self.library.set_setting("close_to_tray", on))
+        form.addWidget(self.close_tray)
+        self.global_hotkeys = QCheckBox(
+            "اختصارات كيبورد عامة على ويندوز: Ctrl+Alt+Space "
+            "تشغيل/إيقاف، Ctrl+Alt+الأسهم للتالي/السابق")
+        self.global_hotkeys.toggled.connect(self._hotkeys_toggled)
+        form.addWidget(self.global_hotkeys)
+
+        form.addWidget(QLabel("<b>أغاني مكررة</b>"))
+        row = QHBoxLayout()
+        dup_btn = QPushButton("🔍 اكشف الأغاني المكررة")
+        dup_btn.clicked.connect(self._show_duplicates)
+        row.addWidget(dup_btn)
+        row.addStretch(1)
+        form.addLayout(row)
+
+        form.addWidget(QLabel("<b>تحديث نسخة الويندوز (تحديث صغير)</b>"))
+        self.selfupdate_label = QLabel(
+            "التحديثات الجاية بتنزل كود بس (عشرات الكيلوبايت) من "
+            "الريبو بدل EXE كامل، وتتفعّل بعد إعادة التشغيل، ولو "
+            "باظت البرنامج بيرجع للنسخة اللي قبلها لوحده.")
+        self.selfupdate_label.setWordWrap(True)
+        form.addWidget(self.selfupdate_label)
+        row = QHBoxLayout()
+        check_upd = QPushButton("افحص تحديث صغير دلوقتي")
+        check_upd.clicked.connect(self._check_selfupdate)
+        row.addWidget(check_upd)
+        row.addStretch(1)
+        form.addLayout(row)
 
         form.addWidget(QLabel("<b>التحديثات</b>"))
         self.auto_check = QCheckBox(
@@ -573,7 +766,7 @@ class MainWindow(QMainWindow):
             "إصدار Sona الأصلي اللي النسخة دي مواكباه: %s<br>"
             "الرخصة: GPL-3.0 — المصدر متاح بنفس الرخصة.<br>"
             "مزيكتك وبياناتك على جهازك في %%APPDATA%%\\SonaWindows، "
-            "والنت بيستخدم لفحص التحديثات والتنزيل والكلمات الأونلاين "
+            "والنت بيستخدم لفحص التحديثات والتنزيل "
             "لما تطلبها بس."
             % (APP_NAME, VERSION, UPSTREAM_REPO, UPSTREAM_REPO,
                UPSTREAM_BASELINE))
@@ -607,17 +800,6 @@ class MainWindow(QMainWindow):
         left.addWidget(self.now_artist)
         left.addStretch(1)
         layout.addLayout(left, 1)
-        mid = QVBoxLayout()
-        lyr_row = QHBoxLayout()
-        lyr_row.addWidget(QLabel("الكلمات"), 1)
-        online_btn = QPushButton("🌐 هات كلمات أونلاين")
-        online_btn.clicked.connect(self.fetch_online_lyrics)
-        lyr_row.addWidget(online_btn)
-        mid.addLayout(lyr_row)
-        self.lyrics_list = QListWidget()
-        self.lyrics_list.setObjectName("lyrics")
-        mid.addWidget(self.lyrics_list)
-        layout.addLayout(mid, 1)
         right = QVBoxLayout()
         right.addWidget(QLabel("قائمة التشغيل"))
         self.queue_list = QListWidget()
@@ -677,11 +859,7 @@ class MainWindow(QMainWindow):
         row.addWidget(next_btn)
         self.repeat_btn = QPushButton("🔁")
         self.repeat_btn.setToolTip(REPEAT_LABELS[self.queue.repeat])
-        home = os.path.expanduser("~")
-        self.dl_video_dir.setText(self.library.get_setting(
-            "dl_video_dir", os.path.join(home, "Videos", "Sona")))
-        self.dl_audio_dir.setText(self.library.get_setting(
-            "dl_audio_dir", os.path.join(home, "Music", "Sona")))
+        self._init_download_dirs()
         rate = self.library.get_setting("dl_rate_kbps", 0)
         self.dl_rate.setText(str(rate) if rate else "")
         self.dl_proxy.setText(self.library.get_setting("dl_proxy", ""))
@@ -704,10 +882,25 @@ class MainWindow(QMainWindow):
         for i in range(self.backup_schedule.count()):
             if self.backup_schedule.itemData(i) == schedule:
                 self.backup_schedule.setCurrentIndex(i)
-        theme = self.library.get_setting("theme", "dark")
+        theme = themes.normalize_theme(
+            self.library.get_setting("theme", themes.DEFAULT_THEME))
         for i in range(self.theme_combo.count()):
             if self.theme_combo.itemData(i) == theme:
                 self.theme_combo.setCurrentIndex(i)
+        if hasattr(self, "dynamic_accent"):
+            self.dynamic_accent.blockSignals(True)
+            self.dynamic_accent.setChecked(bool(
+                self.library.get_setting("dynamic_accent", True)))
+            self.dynamic_accent.blockSignals(False)
+        for attr, key, default in [
+                ("minimize_tray", "minimize_to_tray", True),
+                ("close_tray", "close_to_tray", False),
+                ("global_hotkeys", "global_hotkeys", True)]:
+            if hasattr(self, attr):
+                box = getattr(self, attr)
+                box.blockSignals(True)
+                box.setChecked(bool(self.library.get_setting(key, default)))
+                box.blockSignals(False)
         hidden = set(self.library.get_setting("hidden_tabs", []))
         for key, check in self.tab_checks.items():
             check.blockSignals(True)
@@ -733,6 +926,10 @@ class MainWindow(QMainWindow):
         eq_btn.setToolTip("الإكولايزر")
         eq_btn.clicked.connect(self._equalizer_info)
         row.addWidget(eq_btn)
+        mini = QPushButton("🗔 مصغر")
+        mini.setToolTip("مشغل مصغر دايماً فوق")
+        mini.clicked.connect(self.toggle_mini_player)
+        row.addWidget(mini)
         expand = QPushButton("⤢ المشغل")
         expand.clicked.connect(lambda: self.pages.setCurrentIndex(5))
         row.addWidget(expand)
@@ -761,16 +958,17 @@ class MainWindow(QMainWindow):
         self.toggle_play()
 
     def _apply_style(self):
-        r, g, b = self.accent
+        theme_name = self.library.get_setting("theme", themes.DEFAULT_THEME) \
+            if hasattr(self, "library") else themes.DEFAULT_THEME
+        palette = themes.get_theme(theme_name)
+        dynamic = True
+        if hasattr(self, "library"):
+            dynamic = bool(self.library.get_setting("dynamic_accent", True))
+        r, g, b = self.accent if dynamic else palette["accent"]
         accent = "rgb(%d,%d,%d)" % (r, g, b)
-        theme = self.library.get_setting("theme", "dark") \
-            if hasattr(self, "library") else "dark"
-        if theme == "light":
-            bg, panel, card, text, muted, line = \
-                "#f4f4f7", "#e9e9ef", "#ffffff", "#17171c", "#5a5a66", "#d4d4de"
-        else:
-            bg, panel, card, text, muted, line = \
-                "#121216", "#1a1a20", "#16161c", "#f2f2f5", "#9a9aa8", "#26262f"
+        bg, panel, card, text, muted, line = (
+            palette["bg"], palette["panel"], palette["card"],
+            palette["text"], palette["muted"], palette["line"])
         self.setStyleSheet("""
         QMainWindow, QWidget { background:%(bg)s; color:%(text)s;
             font-size:14px; }
@@ -792,9 +990,6 @@ class MainWindow(QMainWindow):
         QListWidget { background:%(card)s; border:none; }
         QListWidget::item { padding:7px; }
         QListWidget::item:selected { background:%(a)s; color:white; }
-        #lyrics::item { color:%(muted)s; font-size:16px; }
-        #lyrics::item:selected { background:transparent; color:%(a)s;
-            font-weight:bold; font-size:19px; }
         QPushButton { background:%(line)s; border:none; border-radius:9px;
             padding:7px 13px; }
         QPushButton:hover { background:%(a)s; color:white; }
@@ -833,11 +1028,7 @@ class MainWindow(QMainWindow):
         if self.queue.repeat not in REPEAT_LABELS:
             self.queue.repeat = "off"
         self.repeat_btn.setToolTip(REPEAT_LABELS[self.queue.repeat])
-        home = os.path.expanduser("~")
-        self.dl_video_dir.setText(self.library.get_setting(
-            "dl_video_dir", os.path.join(home, "Videos", "Sona")))
-        self.dl_audio_dir.setText(self.library.get_setting(
-            "dl_audio_dir", os.path.join(home, "Music", "Sona")))
+        self._init_download_dirs()
         rate = self.library.get_setting("dl_rate_kbps", 0)
         self.dl_rate.setText(str(rate) if rate else "")
         self.dl_proxy.setText(self.library.get_setting("dl_proxy", ""))
@@ -860,7 +1051,8 @@ class MainWindow(QMainWindow):
         for i in range(self.backup_schedule.count()):
             if self.backup_schedule.itemData(i) == schedule:
                 self.backup_schedule.setCurrentIndex(i)
-        theme = self.library.get_setting("theme", "dark")
+        theme = themes.normalize_theme(
+            self.library.get_setting("theme", themes.DEFAULT_THEME))
         for i in range(self.theme_combo.count()):
             if self.theme_combo.itemData(i) == theme:
                 self.theme_combo.setCurrentIndex(i)
@@ -901,7 +1093,45 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._save_session()
+        if self.library.get_setting("close_to_tray", False) and \
+                self._tray is not None and self._tray.isVisible() and \
+                not getattr(self, "_quitting", False):
+            event.ignore()
+            self.hide()
+            self._tray.showMessage(
+                APP_NAME, "البرنامج شغال في التراي جنب الساعة، "
+                "دوس على أيقونته عشان ترجعله.")
+            return
+        if self._hotkeys is not None:
+            self._hotkeys.unregister()
         super().closeEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange and \
+                self.isMinimized() and \
+                self.library.get_setting("minimize_to_tray", True) and \
+                self._tray is not None and self._tray.isVisible():
+            QTimer.singleShot(0, self.hide)
+
+    def nativeEvent(self, event_type, message):
+        # رسائل اختصارات ويندوز العامة WM_HOTKEY
+        try:
+            if event_type == b"windows_generic_MSG":
+                import ctypes.wintypes
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == hotkeys.WM_HOTKEY:
+                    action = hotkeys.action_for_hotkey_id(msg.wParam)
+                    if action == "toggle":
+                        self.toggle_play()
+                    elif action == "next":
+                        self.play_next(auto=False)
+                    elif action == "previous":
+                        self.play_previous()
+                    return True, 0
+        except Exception:
+            pass
+        return super().nativeEvent(event_type, message)
 
     # ================= السايدبار والعروض =================
     def refresh_sidebar(self):
@@ -920,6 +1150,7 @@ class MainWindow(QMainWindow):
             ("🕘 الأخيرة", ("smart", "recent"), "recent"),
             ("🔥 الأكثر تشغيلاً", ("smart", "top"), "top"),
             ("⬇ التنزيلات", ("downloads", None), "downloads"),
+            ("📊 إحصائيات السماع", ("stats", None), "stats"),
         ]
         entries = [(label, data) for label, data, key in entries
                    if key not in hidden]
@@ -983,11 +1214,16 @@ class MainWindow(QMainWindow):
             self.pages.setCurrentIndex(2)
         elif kind == "downloads":
             self.view_title.setText("⬇ التنزيلات")
+            self._refresh_dl_path_label()
             self.refresh_downloads()
             self.pages.setCurrentIndex(3)
         elif kind == "settings":
             self.view_title.setText("⚙ الإعدادات")
             self.pages.setCurrentIndex(4)
+        elif kind == "stats":
+            self.view_title.setText("📊 إحصائيات السماع")
+            self.refresh_stats()
+            self.pages.setCurrentIndex(6)
 
     def _group_opened(self, item):
         field, value = item.data(Qt.UserRole)
@@ -1309,16 +1545,6 @@ class MainWindow(QMainWindow):
             self.mini_cover.setText("🎵")
             self.big_cover.setPixmap(QPixmap())
             self.big_cover.setText("🎵")
-        lines, synced = lyr.load_lyrics(path, track.get("lyrics") or "")
-        self.lyrics_lines = lines
-        self.lyrics_synced = synced
-        self._lyric_index = -2
-        self.lyrics_list.clear()
-        if lines:
-            for entry in lines:
-                self.lyrics_list.addItem(entry[1] if synced else entry)
-        else:
-            self.lyrics_list.addItem("مفيش كلمات للأغنية دي")
         self._update_fav_button()
         self._refresh_queue_list()
         if autoplay:
@@ -1362,6 +1588,7 @@ class MainWindow(QMainWindow):
                 self._pending_seek = None
 
     def _on_state(self, state):
+        self._refresh_mini()
         self.play_btn.setText(
             "⏸" if state == QMediaPlayer.PlayingState else "▶")
 
@@ -1369,15 +1596,6 @@ class MainWindow(QMainWindow):
         if not self.seek.isSliderDown():
             self.seek.setValue(position)
         self.time_label.setText(fmt_duration(position / 1000))
-        if self.lyrics_synced and self.lyrics_lines:
-            idx = lyr.current_line_index(self.lyrics_lines, position)
-            if idx != self._lyric_index:
-                self._lyric_index = idx
-                if idx >= 0:
-                    self.lyrics_list.setCurrentRow(idx)
-                    self.lyrics_list.scrollToItem(
-                        self.lyrics_list.item(idx),
-                        QAbstractItemView.PositionAtCenter)
 
     def _on_duration(self, duration):
         self.seek.setRange(0, duration)
@@ -1521,6 +1739,18 @@ class MainWindow(QMainWindow):
         info_row.addLayout(info_col, 1)
         layout.addLayout(info_row)
 
+        path_row = QHBoxLayout()
+        self.dl_path_label = QLabel("")
+        self.dl_path_label.setWordWrap(True)
+        self.dl_path_label.setObjectName("dlPath")
+        path_row.addWidget(self.dl_path_label, 1)
+        self.dl_open_folder_btn = QPushButton("📂 افتح فولدر التحميل")
+        self.dl_open_folder_btn.clicked.connect(self._open_download_folder)
+        path_row.addWidget(self.dl_open_folder_btn)
+        layout.addLayout(path_row)
+        self.dl_format.currentIndexChanged.connect(
+            lambda _i: self._refresh_dl_path_label())
+
         ffmpeg_row = QHBoxLayout()
         self.dl_ffmpeg_label = QLabel("")
         self.dl_ffmpeg_label.setWordWrap(True)
@@ -1538,7 +1768,24 @@ class MainWindow(QMainWindow):
         self.dl_progress.hide()
         layout.addWidget(self.dl_progress)
         self.dl_status = QLabel("")
+        self.dl_status.setWordWrap(True)
         layout.addWidget(self.dl_status)
+
+        queue_row = QHBoxLayout()
+        add_queue = QPushButton("➕ ضيف اللينك/اللينكات لقائمة الانتظار")
+        add_queue.clicked.connect(self._add_links_to_queue)
+        queue_row.addWidget(add_queue)
+        import_pl = QPushButton("🎧 استورد بلاي ليست يوتيوب وحمّلها")
+        import_pl.clicked.connect(self._import_youtube_playlist)
+        queue_row.addWidget(import_pl)
+        clear_q = QPushButton("نضّف اللي خلص من الانتظار")
+        clear_q.clicked.connect(self._clear_finished_queue)
+        queue_row.addWidget(clear_q)
+        queue_row.addStretch(1)
+        layout.addLayout(queue_row)
+        self.queue_list_widget = QListWidget()
+        self.queue_list_widget.setMaximumHeight(110)
+        layout.addWidget(self.queue_list_widget)
 
         hist_row = QHBoxLayout()
         hist_row.addWidget(QLabel("<b>سجل التنزيلات</b>"), 1)
@@ -1555,16 +1802,127 @@ class MainWindow(QMainWindow):
         return page
 
 
+
+    # ================= مسارات التحميل (مش على C) =================
+    def _init_download_dirs(self):
+        """يحدد مسارات التحميل: اختيار المستخدم المحفوظ يفضل، وإلا
+        أول قرص غير C فيه مساحة (SonaDownloads)، وإلا needs_choice
+        ومفيش أي تحميل صامت على C."""
+        saved_video = self.library.get_setting("dl_video_dir", "") or ""
+        saved_audio = self.library.get_setting("dl_audio_dir", "") or ""
+        saved_ffmpeg = self.library.get_setting("dl_ffmpeg_dir", "") or ""
+        auto = bool(self.library.get_setting("dl_dirs_auto", False))
+        if auto and saved_video and paths.is_windows() and \
+                not os.path.isdir(os.path.splitdrive(saved_video)[0] + "\\"):
+            # القرص اللي اخترناه تلقائياً اختفى: نعيد الاختيار
+            saved_video = saved_audio = saved_ffmpeg = ""
+        result = paths.resolve_download_dirs(
+            saved_video, saved_audio, saved_ffmpeg)
+        self._dl_needs_choice = result["needs_choice"]
+        self._dl_root = result["root"]
+        self._dl_ffmpeg_dir = result["ffmpeg_dir"]
+        if hasattr(self, "dl_video_dir"):
+            self.dl_video_dir.setText(result["video_dir"])
+            self.dl_audio_dir.setText(result["audio_dir"])
+        if result["auto"] and not self._dl_needs_choice:
+            # نثبّت الاختيار التلقائي عشان ما يتنقلش كل مرة،
+            # ونعلّم إنه تلقائي عشان لو القرص اختفى نعيد الاختيار
+            self.library.set_setting("dl_video_dir", result["video_dir"])
+            self.library.set_setting("dl_audio_dir", result["audio_dir"])
+            self.library.set_setting("dl_ffmpeg_dir", result["ffmpeg_dir"])
+            self.library.set_setting("dl_dirs_auto", True)
+        self._refresh_dl_path_label()
+        return result
+
+    def _current_dl_target_dir(self, choice=None):
+        choice = choice or (self.dl_format.currentData()
+                            if hasattr(self, "dl_format") else None)
+        if choice and choice.get("kind") in ("audio", "mp3"):
+            return self.dl_audio_dir.text().strip()
+        return self.dl_video_dir.text().strip()
+
+    def _refresh_dl_path_label(self):
+        if not hasattr(self, "dl_path_label"):
+            return
+        if getattr(self, "_dl_needs_choice", False):
+            self.dl_path_label.setText(
+                "📂 مسار التحميل لسه مش متحدد: ملقيتش قرص غير C، "
+                "والتحميل مش هيروح C في صمت. دوس «نزّل» أو اختار "
+                "فولدر من الإعدادات وهيتحفظ اختيارك.")
+            return
+        target = self._current_dl_target_dir()
+        ffmpeg_dir = self._ffmpeg_dir() if hasattr(self, "_dl_ffmpeg_dir") \
+            else ""
+        text = "📂 هيتحمّل في: %s" % (target or "—")
+        if ffmpeg_dir:
+            text += "\n🧩 أداة الدمج ffmpeg مكانها: %s" % ffmpeg_dir
+        self.dl_path_label.setText(text)
+
+    def ensure_download_dirs(self, interactive=True):
+        """يتأكد إن مسار التحميل متحدد قبل أي تحميل. لو مفيش غير C
+        يطلب من المستخدم يختار فولدر أول مرة ويحفظه. True لو جاهز."""
+        if not getattr(self, "_dl_needs_choice", False) and \
+                self.dl_video_dir.text().strip():
+            return True
+        if not interactive:
+            return False
+        QMessageBox.information(
+            self, "اختار فولدر التحميل",
+            "ملقيتش قرص غير C على جهازك، والتحميلات مش هتروح على C "
+            "وتاكل مساحته من غير ما تعرف.\n\n"
+            "اختار فولدر للتحميلات (يفضّل على قرص تاني لو عندك)، "
+            "وهعمل جواه Video وAudio وأداة الدمج، وأحفظ اختيارك "
+            "للمرات الجاية.")
+        folder = QFileDialog.getExistingDirectory(
+            self, "اختار فولدر التحميلات")
+        if not folder:
+            self.dl_status.setText(
+                "⚠ التحميل واقف لحد ما تختار فولدر التحميلات.")
+            return False
+        result = paths.dirs_under_root(folder)
+        self._dl_needs_choice = False
+        self._dl_root = result["root"]
+        self._dl_ffmpeg_dir = result["ffmpeg_dir"]
+        self.dl_video_dir.setText(result["video_dir"])
+        self.dl_audio_dir.setText(result["audio_dir"])
+        self.library.set_setting("dl_video_dir", result["video_dir"])
+        self.library.set_setting("dl_audio_dir", result["audio_dir"])
+        self.library.set_setting("dl_ffmpeg_dir", result["ffmpeg_dir"])
+        self.library.set_setting("dl_dirs_auto", False)
+        self._refresh_dl_path_label()
+        self._refresh_ffmpeg_ui()
+        return True
+
+    def _open_download_folder(self):
+        folder = getattr(self, "_last_download_path", "") or \
+            self._current_dl_target_dir()
+        if folder and os.path.isfile(folder):
+            folder = os.path.dirname(folder)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+            webbrowser.open("file:///" + folder.replace("\\", "/"))
+
+    def _dynamic_accent_toggled(self, on):
+        self.library.set_setting("dynamic_accent", bool(on))
+        self._apply_style()
+
     # ================= أداة الدمج ffmpeg =================
+    def _ffmpeg_dir(self):
+        return getattr(self, "_dl_ffmpeg_dir", "") or ""
+
     def _ffmpeg_ready(self):
-        return downloader.ffmpeg_available(self.library.data_dir)
+        return downloader.ffmpeg_available(
+            self.library.data_dir, self._ffmpeg_dir() or None)
 
     def _refresh_ffmpeg_ui(self):
         """يحدّث نصوص/زرار أداة الدمج في الإعدادات والتنزيلات."""
         ready = self._ffmpeg_ready()
         if ready:
-            text = ("✅ أداة الدمج ffmpeg جاهزة: جودات الفيديو العالية "
-                    "والتحويل لـMP3 متاحين في قسم التنزيلات.")
+            where = downloader.ffmpeg_path(
+                self.library.data_dir, self._ffmpeg_dir() or None) or ""
+            text = ("✅ أداة الدمج ffmpeg جاهزة (%s): جودات الفيديو "
+                    "العالية والتحويل لـMP3 متاحين في قسم التنزيلات."
+                    % where)
         else:
             text = ("ℹ️ أداة الدمج ffmpeg لسه ما نزلتش. جودات الفيديو "
                     "العالية وMP3 ظاهرين في قسم التنزيلات، واختيار أي "
@@ -1573,6 +1931,8 @@ class MainWindow(QMainWindow):
                     "والفيديو 360p شغالين على طول."
                     % (downloader.FFMPEG_DOWNLOAD_SIZE_MB,
                        downloader.FFMPEG_SOURCE_NAME))
+            if self._ffmpeg_dir():
+                text += " هتتحفظ في: %s" % self._ffmpeg_dir()
         if hasattr(self, "ffmpeg_label"):
             self.ffmpeg_label.setText(text)
         if hasattr(self, "dl_ffmpeg_label"):
@@ -1589,6 +1949,8 @@ class MainWindow(QMainWindow):
             if pending:
                 self.start_download(*pending)
             return
+        if not self.ensure_download_dirs():
+            return
         if self._ffmpeg_worker and self._ffmpeg_worker.isRunning():
             if pending:
                 self._pending_after_ffmpeg = pending
@@ -1601,7 +1963,8 @@ class MainWindow(QMainWindow):
         self.dl_status.setText(
             "بنزّل أداة الدمج ffmpeg (مرة واحدة، حوالي %d ميجا)…"
             % downloader.FFMPEG_DOWNLOAD_SIZE_MB)
-        self._ffmpeg_worker = FfmpegWorker(self.library.data_dir)
+        self._ffmpeg_worker = FfmpegWorker(
+            self.library.data_dir, self._ffmpeg_dir())
         self._ffmpeg_worker.progress.connect(self._download_progress)
         self._ffmpeg_worker.done.connect(self._ffmpeg_done)
         self._ffmpeg_worker.failed.connect(self._ffmpeg_failed)
@@ -1672,6 +2035,7 @@ class MainWindow(QMainWindow):
         for option in self._dl_options:
             self.dl_format.addItem(option["label"], option)
         # نرجع لنفس الاختيار لو لسه موجود
+        self._refresh_dl_path_label()
         for i, option in enumerate(self._dl_options):
             if option["id"] == current.get("id") and \
                     option["kind"] == current.get("kind"):
@@ -1714,7 +2078,7 @@ class MainWindow(QMainWindow):
                 "dl_subtitle_langs", "ar,en"),
             "extra_args": self.library.get_setting("dl_extra_args", ""),
             "ffmpeg_location": downloader.ffmpeg_path(
-                self.library.data_dir) or "",
+                self.library.data_dir, self._ffmpeg_dir() or None) or "",
         }
 
     def start_download(self, url=None, choice=None, info=None):
@@ -1726,6 +2090,8 @@ class MainWindow(QMainWindow):
         if self._download_worker and self._download_worker.isRunning():
             QMessageBox.information(self, "التنزيلات",
                                     "فيه تنزيل شغال، استنى يخلص.")
+            return
+        if not self.ensure_download_dirs():
             return
         if choice.get("needs_ffmpeg") and not self._ffmpeg_ready():
             # الجودة دي محتاجة دمج: نزّل الأداة مرة واحدة الأول،
@@ -1760,7 +2126,9 @@ class MainWindow(QMainWindow):
             "thumbnail": info.get("thumbnail", ""), "status": "done"})
         self.dl_progress.hide()
         self.dl_button.setEnabled(True)
-        self.dl_status.setText("✅ اتنزّل: " + os.path.basename(path))
+        self._last_download_path = path
+        self.dl_status.setText("✅ اتنزّل في: " + path)
+        self._refresh_dl_path_label()
         self.refresh_downloads()
         # الأغنية تدخل المكتبة لوحدها
         if os.path.splitext(path)[1].lower() in lib.AUDIO_EXTS:
@@ -1793,11 +2161,13 @@ class MainWindow(QMainWindow):
                 last_day = day
             size_mb = (record.get("size") or 0) / 1048576.0
             exists = os.path.isfile(record.get("path") or "")
-            text = "▶ %s\n%s · %s · %.0f م.ب · %s" % (
+            text = "▶ %s\n%s · %s · %.0f م.ب · %s\n📂 %s" % (
                 record.get("title") or "", record.get("channel") or "",
                 (record.get("ext") or "").upper(), size_mb,
-                "محفوظ" if exists else "الملف اتمسح")
+                "محفوظ" if exists else "الملف اتمسح",
+                record.get("path") or "")
             item = QListWidgetItem(text)
+            item.setToolTip(record.get("path") or "")
             item.setData(Qt.UserRole, record)
             self.downloads_list.addItem(item)
 
@@ -1817,6 +2187,9 @@ class MainWindow(QMainWindow):
         menu.addAction("▶ شغّل", lambda: self._download_opened(item))
         menu.addAction("📂 افتح الفولدر", lambda: webbrowser.open(
             "file:///" + os.path.dirname(record.get("path") or "")))
+        menu.addAction("📋 انسخ مسار الملف", lambda:
+                       QApplication.clipboard().setText(
+                           record.get("path") or ""))
         menu.addAction("شيل من السجل (الملف يفضل)", lambda: (
             self.library.delete_download(record["id"]),
             self.refresh_downloads()))
@@ -1836,6 +2209,16 @@ class MainWindow(QMainWindow):
         if folder:
             edit.setText(folder)
             self.library.set_setting(key, folder)
+            self.library.set_setting("dl_dirs_auto", False)
+            self._dl_needs_choice = False
+            self._refresh_dl_path_label()
+
+    def _dl_dir_edited(self, edit, key):
+        self.library.set_setting(key, edit.text().strip())
+        self.library.set_setting("dl_dirs_auto", False)
+        if edit.text().strip():
+            self._dl_needs_choice = False
+        self._refresh_dl_path_label()
 
     def _dl_rate_changed(self):
         text = self.dl_rate.text().strip()
@@ -1960,6 +2343,410 @@ class MainWindow(QMainWindow):
                 self.library.followed_channels():
             self.check_channels()
 
+
+    # ================= تراي / مصغر / اختصارات عامة =================
+    def _setup_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray = None
+            return
+        icon_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "assets", "icon.png")
+        icon = QIcon(icon_path) if os.path.isfile(icon_path) else \
+            self.style().standardIcon(QStyle.SP_MediaPlay)
+        self._tray = QSystemTrayIcon(icon, self)
+        self._tray.setToolTip(APP_NAME)
+        menu = QMenu(self)
+        menu.addAction("افتح البرنامج", self._show_from_tray)
+        menu.addAction("▶/⏸ تشغيل/إيقاف", self.toggle_play)
+        menu.addAction("⏭ اللي بعدها",
+                       lambda: self.play_next(auto=False))
+        menu.addAction("⏮ اللي قبلها", self.play_previous)
+        menu.addSeparator()
+        menu.addAction("اقفل خالص", self._quit_from_tray)
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(
+            lambda reason: self._show_from_tray()
+            if reason == QSystemTrayIcon.DoubleClick else None)
+        self._tray.show()
+
+    def _show_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_from_tray(self):
+        self._quitting = True
+        self.close()
+        QApplication.quit()
+
+    def toggle_mini_player(self):
+        if self._mini is None:
+            self._mini = MiniPlayer(self)
+        if self._mini.isVisible():
+            self._mini.hide()
+        else:
+            self._refresh_mini()
+            self._mini.show()
+            self._mini.raise_()
+
+    def _refresh_mini(self):
+        if self._mini is None:
+            return
+        current = self.queue.current()
+        track = self.library.track(current) if current else None
+        playing = self.player.playbackState() == \
+            QMediaPlayer.PlayingState
+        self._mini.refresh(
+            (track or {}).get("title") or self.mini_title.text(),
+            (track or {}).get("artist") or "", playing)
+
+    def _setup_hotkeys(self):
+        if not self.library.get_setting("global_hotkeys", True):
+            return
+        if not hotkeys.is_windows():
+            return
+        try:
+            self._hotkeys = hotkeys.GlobalHotkeys(int(self.winId()))
+            registered = self._hotkeys.register()
+            if registered:
+                self.statusBar().showMessage(
+                    "⌨ الاختصارات العامة شغالة: Ctrl+Alt+Space/الأسهم",
+                    4000)
+        except Exception:
+            self._hotkeys = None
+
+    def _hotkeys_toggled(self, on):
+        self.library.set_setting("global_hotkeys", bool(on))
+        if on:
+            self._setup_hotkeys()
+        elif self._hotkeys is not None:
+            self._hotkeys.unregister()
+            self._hotkeys = None
+
+    # ================= إحصائيات =================
+    def _make_stats_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.stats_label = QLabel("")
+        self.stats_label.setWordWrap(True)
+        layout.addWidget(self.stats_label)
+        layout.addWidget(QLabel("<b>تشغيلات آخر 7 أيام</b>"))
+        self.stats_chart = StatsChart()
+        layout.addWidget(self.stats_chart)
+        refresh = QPushButton("🔄 حدّث الإحصائيات")
+        refresh.clicked.connect(self.refresh_stats)
+        layout.addWidget(refresh)
+        layout.addStretch(1)
+        return page
+
+    def refresh_stats(self):
+        stats = self.library.listening_stats()
+        hours = stats["estimated_seconds"] / 3600.0
+        self.stats_label.setText(
+            "🎵 أغاني في المكتبة: %d\n"
+            "▶ مرات التشغيل كلها: %d\n"
+            "⏱ وقت سماع تقديري: %.1f ساعة\n"
+            "🎤 أكتر فنان: %s (%d مرة)\n"
+            "🔥 أكتر أغنية: %s (%d مرة)\n"
+            "♥ المفضلة: %d"
+            % (stats["total_tracks"], stats["total_plays"], hours,
+               stats["top_artist"] or "—", stats["top_artist_plays"],
+               stats["top_track"] or "—", stats["top_track_plays"],
+               stats["favorites"]))
+        self.stats_chart.set_data(stats["per_day"])
+
+    # ================= بلاي ليست ذكية =================
+    def _new_smart_playlist(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("بلاي ليست ذكية")
+        form = QFormLayout(dialog)
+        name = QLineEdit()
+        artist = QLineEdit()
+        genre = QLineEdit()
+        year_from = QLineEdit()
+        year_to = QLineEdit()
+        not_played = QLineEdit()
+        min_plays = QLineEdit()
+        limit = QLineEdit("50")
+        form.addRow("الاسم", name)
+        form.addRow("فنان (جزء من الاسم)", artist)
+        form.addRow("نوع", genre)
+        form.addRow("سنة من", year_from)
+        form.addRow("سنة لحد", year_to)
+        form.addRow("ما اتسمعتش من كام يوم", not_played)
+        form.addRow("اتسمعت على الأقل كام مرة", min_plays)
+        form.addRow("أقصى عدد", limit)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted or not name.text().strip():
+            return
+        def num(edit):
+            try:
+                return int(edit.text()) if edit.text().strip() else 0
+            except ValueError:
+                return 0
+        rules = {"artist": artist.text().strip(),
+                 "genre": genre.text().strip(),
+                 "year_from": num(year_from), "year_to": num(year_to),
+                 "not_played_days": num(not_played),
+                 "min_plays": num(min_plays), "limit": num(limit),
+                 "sort": "plays"}
+        _pid, count = self.library.create_smart_playlist(
+            name.text().strip(), rules)
+        self.refresh_sidebar()
+        QMessageBox.information(
+            self, "بلاي ليست ذكية",
+            "اتعملت «%s» وفيها %d أغنية حسب القواعد. "
+            "زرار «حدّث الذكية» بيعيد تطبيق القواعد بعدين."
+            % (name.text().strip(), count))
+
+    def _refresh_smart_playlist(self):
+        if not self.current_playlist_id:
+            QMessageBox.information(
+                self, "بلاي ليست ذكية",
+                "افتح بلاي ليست ذكية الأول من السايدبار.")
+            return
+        count = self.library.refresh_smart_playlist(
+            self.current_playlist_id)
+        if count is None:
+            QMessageBox.information(
+                self, "بلاي ليست ذكية",
+                "البلاي ليست دي مش ذكية (مفيش قواعد محفوظة ليها).")
+            return
+        self.source_tracks = self.library.playlist_tracks(
+            self.current_playlist_id)
+        self._apply_search()
+        self.statusBar().showMessage(
+            "⚡ اتحدثت البلاي ليست الذكية: %d أغنية" % count, 4000)
+
+    # ================= مكررات =================
+    def _show_duplicates(self):
+        groups = self.library.find_duplicates()
+        if not groups:
+            QMessageBox.information(
+                self, "أغاني مكررة", "مفيش أغاني مكررة في المكتبة 🎉")
+            return
+        lines = []
+        extras = []
+        for group in groups:
+            keep = group["keep"]
+            lines.append("• %s — %s (هنخلي: %s)" % (
+                keep.get("title") or "", keep.get("artist") or "",
+                keep["path"]))
+            for extra in group["extras"]:
+                lines.append("    زيادة: %s" % extra["path"])
+                extras.append(extra)
+        dest_root = os.path.join(
+            self._dl_root or os.path.expanduser("~"), "SonaDuplicates")
+        answer = QMessageBox.question(
+            self, "أغاني مكررة",
+            "لقينا %d مجموعة مكررة، والزيادة %d ملف.\n\n%s\n\n"
+            "أنقل الزيادة لفولدر المكررات (مش حذف نهائي):\n%s"
+            % (len(groups), len(extras), "\n".join(lines[:30]),
+               dest_root))
+        if answer != QMessageBox.Yes:
+            return
+        moved = self.library.move_duplicates(extras, dest_root)
+        self.show_tracks(self.library.all_tracks(), "كل الأغاني")
+        QMessageBox.information(
+            self, "أغاني مكررة",
+            "اتنقل %d ملف زيادة لفولدر المكررات:\n%s\n"
+            "تقدر تراجعهم وتمسحهم بنفسك وقت ما تحب."
+            % (len(moved), dest_root))
+
+    # ================= قائمة انتظار التحميل =================
+    def _queue_preference(self):
+        choice = self.dl_format.currentData() or {}
+        if choice.get("kind") in ("audio", "mp3"):
+            return {"kind": choice["kind"]}
+        return {"kind": "video", "height": choice.get("height") or 0}
+
+    def _refresh_queue_list(self):
+        self.queue_list_widget.clear()
+        icons = {"waiting": "⏳", "downloading": "⬇",
+                 "done": "✅", "failed": "⚠"}
+        for job in self.download_queue.jobs:
+            text = "%s %s" % (icons.get(job["status"], ""),
+                              job["title"] or job["url"])
+            if job["status"] == "done":
+                text += "\n📂 " + job["path"]
+            elif job["status"] == "failed":
+                text += "\n" + job["error"]
+            self.queue_list_widget.addItem(text)
+        counts = self.download_queue.counts()
+        if self.download_queue.jobs:
+            self.dl_status.setText(
+                "قائمة الانتظار: %d مستني، %d بيتحمّل، %d خلص، %d فشل"
+                % (counts["waiting"], counts["downloading"],
+                   counts["done"], counts["failed"]))
+
+    def _add_links_to_queue(self):
+        urls = downloader.extract_urls(self.dl_url.text())
+        if not urls:
+            QMessageBox.information(
+                self, "قائمة الانتظار",
+                "الصق لينك أو كذا لينك في الشريط الأول.")
+            return
+        if not self.ensure_download_dirs():
+            return
+        preference = self._queue_preference()
+        for url in urls:
+            if downloader.is_playlist_url(url):
+                self._fetch_playlist_into_queue(url, preference)
+            else:
+                self.download_queue.add(url, preference)
+        self._refresh_queue_list()
+        self._process_queue()
+
+    def _import_youtube_playlist(self):
+        url = downloader.extract_url(self.dl_url.text())
+        if not url.startswith("http"):
+            url, ok = QInputDialog.getText(
+                self, "استيراد بلاي ليست يوتيوب",
+                "لينك البلاي ليست:")
+            if not ok or not url.strip().startswith("http"):
+                return
+            url = url.strip()
+        if not self.ensure_download_dirs():
+            return
+        self._fetch_playlist_into_queue(url, self._queue_preference())
+
+    def _fetch_playlist_into_queue(self, url, preference):
+        self.dl_status.setText("بجيب عناصر البلاي ليست…")
+        self._playlist_worker = PlaylistFetchWorker(url)
+        self._playlist_worker.done.connect(
+            lambda items: self._playlist_fetched(items, preference))
+        self._playlist_worker.failed.connect(
+            lambda msg: self.dl_status.setText(
+                "⚠ جلب البلاي ليست فشل: " + msg))
+        self._playlist_worker.start()
+
+    def _playlist_fetched(self, items, preference):
+        self.download_queue.add_many(items, preference)
+        self.dl_status.setText(
+            "اتضافت %d أغنية من البلاي ليست لقائمة الانتظار"
+            % len(items))
+        self._refresh_queue_list()
+        self._process_queue()
+
+    def _process_queue(self):
+        if self._queue_worker and self._queue_worker.isRunning():
+            return
+        job = self.download_queue.next_waiting()
+        if not job:
+            self._refresh_queue_list()
+            return
+        if not self.ensure_download_dirs():
+            return
+        job["status"] = "downloading"
+        self._refresh_queue_list()
+        self.dl_progress.setValue(0)
+        self.dl_progress.show()
+        self._queue_worker = QueueDownloadWorker(
+            job, self._download_settings(), self._ffmpeg_ready())
+        self._queue_worker.progress.connect(self._download_progress)
+        self._queue_worker.done.connect(self._queue_job_done)
+        self._queue_worker.failed.connect(self._queue_job_failed)
+        self._queue_worker.start()
+
+    def _queue_job_done(self, job, path, info):
+        job["status"] = "done"
+        job["path"] = path
+        choice = job.get("choice") or {}
+        self.library.add_download({
+            "url": job["url"],
+            "title": info.get("title") or job["title"] or
+            os.path.splitext(os.path.basename(path))[0],
+            "channel": info.get("channel") or job["channel"],
+            "kind": choice.get("kind", ""), "quality": choice.get("label", ""),
+            "ext": choice.get("ext", ""),
+            "size": os.path.getsize(path) if os.path.isfile(path) else 0,
+            "path": path, "thumbnail": info.get("thumbnail", ""),
+            "status": "done"})
+        self._last_download_path = path
+        self.dl_status.setText("✅ اتنزّل في: " + path)
+        self.refresh_downloads()
+        if os.path.splitext(path)[1].lower() in lib.AUDIO_EXTS:
+            folder = os.path.dirname(path)
+            if folder not in self.folders():
+                self.folders_list.addItem(folder)
+                self.library.set_setting("folders", self.folders())
+                self._update_watcher()
+            self.rescan()
+        self._refresh_queue_list()
+        self._process_queue()
+
+    def _queue_job_failed(self, job, message):
+        job["status"] = "failed"
+        job["error"] = message
+        self._refresh_queue_list()
+        self._process_queue()
+
+    def _clear_finished_queue(self):
+        self.download_queue.clear_finished()
+        self._refresh_queue_list()
+
+    # ================= تحديث صغير =================
+    def _check_selfupdate(self):
+        self.selfupdate_label.setText("بفحص تحديث صغير من الريبو…")
+        self._selfupdate_worker = SelfUpdateWorker("check")
+        self._selfupdate_worker.checked.connect(self._selfupdate_checked)
+        self._selfupdate_worker.failed.connect(
+            lambda msg: self.selfupdate_label.setText("⚠ " + msg))
+        self._selfupdate_worker.start()
+
+    def _selfupdate_checked(self, update):
+        if not update:
+            self.selfupdate_label.setText(
+                "✅ إنت على أحدث نسخة (%s)، مفيش تحديث صغير جديد."
+                % VERSION)
+            return
+        self._pending_selfupdate = update
+        size_kb = max(1, int((update.get("size") or 0) / 1024))
+        answer = QMessageBox.question(
+            self, "تحديث صغير",
+            "فيه تحديث صغير %s (كود بس، حوالي %d كيلوبايت بدل "
+            "EXE كامل).\n%s\n\nأنزّله دلوقتي ويتفعّل بعد إعادة "
+            "التشغيل؟" % (update["version"], size_kb,
+                          update.get("notes") or ""))
+        if answer != QMessageBox.Yes:
+            return
+        self.selfupdate_label.setText("بنزّل التحديث الصغير…")
+        self._selfupdate_worker = SelfUpdateWorker(
+            "stage", update=update, download_root=self._dl_root or "")
+        self._selfupdate_worker.staged.connect(self._selfupdate_staged)
+        self._selfupdate_worker.failed.connect(
+            lambda msg: self.selfupdate_label.setText("⚠ " + msg))
+        self._selfupdate_worker.start()
+
+    def _selfupdate_staged(self, version):
+        answer = QMessageBox.question(
+            self, "تحديث صغير",
+            "التحديث %s جاهز. أعيد تشغيل البرنامج دلوقتي عشان "
+            "يتفعّل؟ لو باظ، البرنامج هيرجع للنسخة الحالية لوحده."
+            % version)
+        if answer == QMessageBox.Yes:
+            self._restart_app()
+        else:
+            self.selfupdate_label.setText(
+                "✅ التحديث %s جاهز وهيتفعّل أول ما تقفل وتفتح."
+                % version)
+
+    def _restart_app(self):
+        import subprocess
+        import sys as _sys
+        self._save_session()
+        self._quitting = True
+        if getattr(_sys, "frozen", False):
+            subprocess.Popen([_sys.executable])
+        else:
+            subprocess.Popen([_sys.executable] + _sys.argv)
+        QApplication.quit()
+
     # ================= نسخ احتياطي =================
     def _export_backup(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -2073,7 +2860,6 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.Accepted:
             return
         fields = {key: edit.text().strip() for key, edit in edits.items()}
-        fields["lyrics"] = track.get("lyrics") or ""
         try:
             updated = self.library.update_track_tags(track["path"], fields)
         except Exception as exc:
@@ -2098,48 +2884,7 @@ class MainWindow(QMainWindow):
                 fmt_duration(track.get("duration")), size / 1048576.0,
                 track.get("play_count") or 0, track["path"]))
 
-    # ================= كلمات أونلاين وسرعة وإكولايزر =================
-    def fetch_online_lyrics(self):
-        current = self.queue.current()
-        track = self.library.track(current) if current else None
-        if not track:
-            QMessageBox.information(self, "كلمات أونلاين",
-                                    "شغّل أغنية الأول.")
-            return
-        self.statusBar().showMessage("بدوّر على كلمات أونلاين (LRCLIB)…")
-        self._lyrics_worker = OnlineLyricsWorker(track)
-        self._lyrics_worker.done.connect(
-            lambda result: self._online_lyrics_ready(track, result))
-        self._lyrics_worker.failed.connect(
-            lambda msg: self.statusBar().showMessage("⚠ " + msg, 5000))
-        self._lyrics_worker.start()
-
-    def _online_lyrics_ready(self, track, result):
-        text = result["synced"] or result["plain"]
-        choice = QMessageBox.question(
-            self, "كلمات أونلاين",
-            "لقينا كلمات من LRCLIB%s. نحفظها في تاجز الملف؟" % (
-                " (متزامنة)" if result["synced"] else ""),
-            QMessageBox.Yes | QMessageBox.No)
-        lines, synced = lyr.load_lyrics(track["path"], text)
-        self.lyrics_lines = lines
-        self.lyrics_synced = synced
-        self.lyrics_list.clear()
-        for entry in lines:
-            self.lyrics_list.addItem(entry[1] if synced else entry)
-        if choice == QMessageBox.Yes:
-            fields = {key: track.get(key) or "" for key in
-                      ("title", "artist", "album", "genre", "year",
-                       "track_no")}
-            fields["lyrics"] = text
-            try:
-                self.library.update_track_tags(track["path"], fields)
-                self.statusBar().showMessage(
-                    "اتحفظت الكلمات في الملف ✅", 4000)
-            except Exception as exc:
-                QMessageBox.warning(self, "كلمات أونلاين",
-                                    "معرفناش نحفظها: %s" % exc)
-
+    # ================= سرعة وإكولايزر =================
     def _speed_menu(self):
         menu = QMenu(self)
         for rate in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0):
@@ -2204,7 +2949,6 @@ class MainWindow(QMainWindow):
         self._ffmpeg_worker = None
         self._pending_after_ffmpeg = None
         self._channel_worker = None
-        self._lyrics_worker = None
         self._dl_info = None
         self._dl_options = []
         self._watcher = QFileSystemWatcher(self)

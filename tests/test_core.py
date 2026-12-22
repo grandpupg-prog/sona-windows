@@ -12,7 +12,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from sona import UPSTREAM_BASELINE, lyrics, m3u, updater  # noqa: E402
+from sona import UPSTREAM_BASELINE, m3u, updater  # noqa: E402
 from sona.library import Library, cached_cover, dominant_color, read_tags  # noqa: E402
 from sona.queue import PlayQueue  # noqa: E402
 
@@ -112,9 +112,6 @@ def make_fixtures(root):
     with open(os.path.join(music, "broken.mp3"), "w", encoding="utf-8") as f:
         f.write("ده مش ملف صوت أصلاً")
 
-    with open(os.path.join(music, "english.lrc"), "w", encoding="utf-8") as f:
-        f.write("[00:00.00]First line\n[00:01.50]Second line\n"
-                "[00:01.50][00:05.00]Chorus\n")
     return music, paths, os.path.abspath(wav)
 
 
@@ -132,7 +129,7 @@ def test_library(root):
           and arabic["album"] == "ألبوم أول"
           and arabic["genre"] == "طرب" and arabic["track_no"] == 1)
     check("duration read", arabic["duration"] > 1.5)
-    check("embedded lyrics read", "سطر أول" in arabic["lyrics"])
+    check("no lyrics feature in track data", "lyrics" not in arabic)
     check("artists group", dict(library.groups("artist")).get(
         "Some Artist") == 2)
     check("album tracks", len(library.tracks_where(
@@ -181,19 +178,6 @@ def test_library(root):
     library.close()
     return music, paths
 
-
-def test_lyrics(music, paths):
-    lines, synced = lyrics.load_lyrics(paths[1], "")
-    check("lrc sidecar synced", synced and len(lines) == 4)
-    check("lrc timestamps", lines[0] == (0, "First line")
-          and lines[1][0] == 1500)
-    check("lrc repeated chorus stamps",
-          [t for t, text in lines if text == "Chorus"] == [1500, 5000])
-    check("current line index",
-          lyrics.current_line_index(lines, 1600) == 2
-          and lyrics.current_line_index(lines, 0) == 0)
-    plain, synced2 = lyrics.load_lyrics(paths[0], "سطر أول\nسطر تاني")
-    check("embedded plain lyrics", not synced2 and plain[0] == "سطر أول")
 
 
 def test_queue():
@@ -373,7 +357,6 @@ def test_downloader(root):
 
 def test_library_extras(root, music, paths):
     from sona import backup as backup_mod
-    from sona import online_lyrics
     data = os.path.join(root, "data2")
     library = Library(data_dir=data)
     library.scan_folders([music])
@@ -402,8 +385,7 @@ def test_library_extras(root, music, paths):
     # تعديل تاجز
     updated = library.update_track_tags(paths[1], {
         "title": "عنوان جديد", "artist": "فنان جديد", "album": "ألبوم",
-        "genre": "روك", "year": "2020", "track_no": "7",
-        "lyrics": "كلمات جديدة"})
+        "genre": "روك", "year": "2020", "track_no": "7"})
     reread = library.track(paths[1])
     check("tag edit written to file and library",
           updated["title"] == "عنوان جديد"
@@ -435,32 +417,15 @@ def test_library_extras(root, music, paths):
     check("backup daily due when never backed up",
           backup_mod.backup_due(other) is True)
 
-    # كلمات أونلاين بمحاكاة
-    def fake_fetch(url):
-        return [
-            {"trackName": "Song", "artistName": "Artist", "duration": 200,
-             "syncedLyrics": "[00:01.00]سطر متزامن", "plainLyrics": "سطر"},
-            {"trackName": "Other", "artistName": "X", "duration": 90,
-             "syncedLyrics": "", "plainLyrics": "غيره"}]
-    found = online_lyrics.search_lyrics("Song", "Artist", duration=200,
-                                        fetch=fake_fetch)
-    check("online lyrics picks synced best match",
-          found and "متزامن" in found["synced"])
-    check("online lyrics network failure silent",
-          online_lyrics.search_lyrics(
-              "Song", fetch=lambda u: (_ for _ in ()).throw(OSError()))
-          is None)
-
-    # TTML وQRC
-    from sona import lyrics as lyr_mod
-    ttml = ('<tt xmlns="http://www.w3.org/ns/ttml"><body><div>'
-            '<p begin="00:00:01.500">سطر أول</p>'
-            '<p begin="00:00:03.000">سطر تاني</p></div></body></tt>')
-    check("ttml lyrics parsed",
-          lyr_mod.parse_ttml(ttml) == [(1500, "سطر أول"), (3000, "سطر تاني")])
-    qrc = "[1000,2000]سطر(1000,500) أول(1500,500)\n[3000,1000]تاني(3000,500)"
-    check("qrc lyrics parsed",
-          lyr_mod.parse_qrc(qrc) == [(1000, "سطر أول"), (3000, "تاني")])
+    # تعديل التاجز ما يمسحش كلمات موجودة أصلاً في الملف
+    library.update_track_tags(paths[0], {
+        "title": "أغنية عربي", "artist": "فنان عربي",
+        "album": "ألبوم أول", "genre": "طرب", "year": "",
+        "track_no": "1"})
+    from mutagen import File as MutagenFile
+    tags = MutagenFile(paths[0]).tags
+    check("existing embedded lyrics untouched by tag edit",
+          any(str(k).startswith("USLT") for k in tags.keys()))
     library.close()
     other.close()
 
@@ -531,6 +496,41 @@ def test_ffmpeg_and_fallback(root):
     check("fallback download requests same android_vr client",
           ydl_opts["extractor_args"]["youtube"]["player_client"]
           == ["android_vr"])
+
+    # 360 الاحتياطي فشل (403) وffmpeg موجود -> إعادة كدمج تلقائياً
+    attempts = []
+
+    class FlakyYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            attempts.append(self.opts.get("format"))
+            if len(attempts) == 1:
+                raise OSError("HTTP Error 403: Forbidden")
+            out = os.path.join(root, "v360", "retry.mp4")
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as fh:
+                fh.write(b"x" * 100)
+            return {"requested_downloads": [{"filepath": out}]}
+
+        def prepare_filename(self, info):
+            return os.path.join(root, "v360", "retry.mp4")
+
+    retry_path = downloader.download(
+        "https://youtu.be/x", fallback[0],
+        {"video_dir": os.path.join(root, "v360"),
+         "ffmpeg_location": "/fake/ffmpeg"},
+        ydl_factory=FlakyYDL)
+    check("360 fallback failure retries as merge when ffmpeg ready",
+          len(attempts) == 2 and "bv*" in attempts[1]
+          and os.path.isfile(retry_path))
 
     # موقع غير يوتيوب: مفيش عميل إضافي
     calls.clear()
@@ -625,16 +625,302 @@ def test_ffmpeg_and_fallback(root):
           "كراش تجريبي" in log_text and "RuntimeError" in log_text)
 
 
+def test_paths_and_themes(root):
+    """1.1.2: التحميل مش على C افتراضياً، المسار ظاهر، وثيمات."""
+    from sona import downloader, paths, themes
+
+    gb = 1024 * 1024 * 1024
+    drives = [
+        {"root": "C:\\", "free": 50 * gb, "writable": True},
+        {"root": "D:\\", "free": 20 * gb, "writable": True},
+        {"root": "E:\\", "free": 90 * gb, "writable": True},
+    ]
+    result = paths.resolve_download_dirs(drives=drives, system="win32")
+    check("download dirs auto-pick first non-C drive (D)",
+          result["root"] == os.path.join("D:\\", "SonaDownloads")
+          and result["video_dir"].endswith(os.path.join("SonaDownloads", "Video"))
+          and result["audio_dir"].endswith(os.path.join("SonaDownloads", "Audio"))
+          and result["ffmpeg_dir"].endswith(os.path.join("SonaDownloads", "ffmpeg"))
+          and not result["needs_choice"]
+          and not paths.is_on_c_drive(result["video_dir"]))
+
+    low = [dict(drives[0]),
+           {"root": "D:\\", "free": 10 * 1024 * 1024, "writable": True},
+           dict(drives[2])]
+    result = paths.resolve_download_dirs(drives=low, system="win32")
+    check("download dirs skip nearly-full D, pick E",
+          paths.drive_letter(result["root"]) == "E")
+
+    readonly = [dict(drives[0]),
+                {"root": "D:\\", "free": 20 * gb, "writable": False}]
+    result = paths.resolve_download_dirs(drives=readonly, system="win32")
+    check("only C usable -> needs_choice, no silent C download",
+          result["needs_choice"] and result["video_dir"] == ""
+          and result["audio_dir"] == "")
+
+    result = paths.resolve_download_dirs(
+        saved_video="F:\\MyVideos", saved_audio="F:\\MyMusic",
+        drives=drives, system="win32")
+    check("user-chosen download dirs are respected as-is",
+          result["video_dir"] == "F:\\MyVideos"
+          and result["audio_dir"] == "F:\\MyMusic"
+          and result["ffmpeg_dir"] == "F:\\ffmpeg"
+          and not result["needs_choice"])
+
+    # مفيش فولدر محدد = خطأ واضح، مش تحميل صامت على البيت/C
+    try:
+        downloader.build_ydl_opts(
+            {"id": "18", "kind": "video"}, {"video_dir": ""})
+        no_silent = False
+    except ValueError as exc:
+        no_silent = "مسار التحميل" in str(exc)
+    check("download without a chosen folder is refused clearly", no_silent)
+
+    # ffmpeg في مسار التحميل المختار بيتلقى قبل مكان البيانات القديم
+    dl_root = os.path.join(root, "SonaDownloads")
+    ff_dir = os.path.join(dl_root, "ffmpeg")
+    os.makedirs(ff_dir, exist_ok=True)
+    dummy = os.path.join(ff_dir, "ffmpeg.exe")
+    with open(dummy, "wb") as f:
+        f.write(b"fake")
+    data = os.path.join(root, "appdata-paths")
+    check("ffmpeg discovered in chosen download folder (off C)",
+          downloader.local_ffmpeg_path(data, ff_dir) == dummy
+          and downloader.ffmpeg_available(data, ff_dir))
+
+    # الثيمات: كلها كاملة ومتناسقة، والقديم بيتحول
+    keys = {"label", "bg", "panel", "card", "text", "muted", "line",
+            "accent"}
+    check("six themes, all complete palettes",
+          len(themes.THEMES) == 6
+          and all(keys <= set(t) for t in themes.THEMES.values())
+          and len(themes.theme_choices()) == 6)
+    check("legacy dark theme name migrates to dark_blue",
+          themes.normalize_theme("dark") == "dark_blue"
+          and themes.normalize_theme("purple") == "purple"
+          and themes.normalize_theme("nope") == themes.DEFAULT_THEME)
+
+    def luminance(hex_color):
+        rgb = [int(hex_color[i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
+        return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+
+    check("every theme text contrasts with its background",
+          all(abs(luminance(t["text"]) - luminance(t["bg"])) > 0.45
+              for t in themes.THEMES.values()))
+
+
+def test_v120_features(root, music, paths):
+    """1.2.0: تحديث صغير، قائمة انتظار، بلاي ليست ذكية، مكررات،
+    إحصائيات، اختصارات عامة، استيراد بلاي ليست يوتيوب بمحاكاة."""
+    import base64
+    import hashlib
+    import io
+    import zipfile
+
+    from sona import downloader, hotkeys, selfupdate
+    from sona.library import Library
+
+    # --- تحديث صغير بمحاكاة كاملة ---
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr("sona/__init__.py", 'VERSION = "9.9.9"\n')
+        zf.writestr("sona/ui.py", "# new ui\n")
+    blob = buffer.getvalue()
+    meta = {"version": "9.9.9",
+            "sha256": hashlib.sha256(blob).hexdigest(),
+            "size": len(blob), "notes": "تجريبي"}
+
+    class FakeResp:
+        def __init__(self, data):
+            self.data = data
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return self.data
+
+    def fake_opener(request, timeout=0):
+        url = request.full_url
+        if url.endswith("version.json"):
+            return FakeResp(json.dumps(meta).encode("utf-8"))
+        return FakeResp(base64.encodebytes(blob))
+
+    update = selfupdate.check_for_update(
+        current="1.2.0", opener=fake_opener)
+    check("self-update check finds newer small update",
+          update and update["version"] == "9.9.9")
+    check("self-update check silent when current",
+          selfupdate.check_for_update(current="9.9.9",
+                                      opener=fake_opener) is None)
+    data = os.path.join(root, "appdata-update")
+    dl_root = os.path.join(root, "D-sim", "SonaDownloads")
+    staged = selfupdate.download_and_stage(
+        update, data_dir=data, download_root=dl_root,
+        opener=fake_opener)
+    check("self-update staged off C with verified sha256",
+          os.path.isfile(os.path.join(staged, "sona", "__init__.py"))
+          and staged.startswith(dl_root)
+          and selfupdate.pending_update(data, dl_root)["version"] == "9.9.9")
+    activated = selfupdate.activate_pending(data, dl_root)
+    check("self-update activates on restart",
+          activated == staged
+          and selfupdate.active_update_path(data, dl_root) == staged)
+    # فتح فشل (مفيش boot_ok) -> تراجع للكود المضمّن
+    rolled = selfupdate.rollback_if_boot_failed(data, dl_root)
+    check("self-update rolls back when boot not marked ok",
+          rolled and selfupdate.active_update_path(data, dl_root) is None)
+    # بصمة غلط = رفض
+    bad = dict(update, sha256="0" * 64)
+    try:
+        selfupdate.download_and_stage(bad, data_dir=data,
+                                      download_root=dl_root,
+                                      opener=fake_opener)
+        rejected = False
+    except selfupdate.SelfUpdateError:
+        rejected = True
+    check("self-update rejects bad sha256", rejected)
+
+    # --- قائمة انتظار + بلاي ليست يوتيوب بمحاكاة ---
+    urls = downloader.extract_urls(
+        "شوف https://youtu.be/aaa و https://youtu.be/bbb. تمام")
+    check("queue extracts multiple links", len(urls) == 2)
+    check("playlist url detected",
+          downloader.is_playlist_url(
+              "https://youtube.com/playlist?list=PL123")
+          and not downloader.is_playlist_url("https://youtu.be/aaa"))
+
+    class PlaylistYDL:
+        def __init__(self, opts):
+            self.opts = opts
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def extract_info(self, url, download=True):
+            return {"_type": "playlist", "channel": "قناة", "entries": [
+                {"id": "v1", "title": "أغنية 1", "url": "v1"},
+                {"id": "v2", "title": "أغنية 2",
+                 "url": "https://youtu.be/v2"},
+                None]}
+
+    items = downloader.fetch_playlist(
+        "https://youtube.com/playlist?list=PL123",
+        ydl_factory=PlaylistYDL)
+    check("youtube playlist import mocked",
+          len(items) == 2
+          and items[0]["url"] == "https://www.youtube.com/watch?v=v1"
+          and items[1]["title"] == "أغنية 2")
+    queue = downloader.DownloadQueue()
+    queue.add_many(items, {"kind": "audio"})
+    queue.add("https://youtu.be/zzz", {"kind": "video", "height": 720})
+    first = queue.next_waiting()
+    first["status"] = "done"
+    check("download queue order and counts",
+          queue.next_waiting()["title"] == "أغنية 2"
+          and queue.counts() == {"waiting": 2, "downloading": 0,
+                                 "done": 1, "failed": 0})
+    queue.clear_finished()
+    check("download queue clears finished", len(queue.jobs) == 2)
+
+    options = [
+        {"id": "137", "kind": "video_merge", "height": 1080},
+        {"id": "136", "kind": "video_merge", "height": 720},
+        {"id": "18", "kind": "video", "height": 360},
+        {"id": "140", "kind": "audio", "height": 0},
+    ]
+    check("queue preference picks closest video quality",
+          downloader.choose_option(
+              options, {"kind": "video", "height": 720})["id"] == "136"
+          and downloader.choose_option(
+              options, {"kind": "audio"})["id"] == "140"
+          and downloader.choose_option(
+              options, {"kind": "video"})["id"] == "137")
+
+    # --- ذكية / مكررات / إحصائيات على مكتبة حقيقية ---
+    library = Library(data_dir=os.path.join(root, "data-v120"))
+    library.scan_folders([music])
+    # اختبار التاجز اللي قبلنا غيّر بيانات english؛ نرجّعها
+    library.update_track_tags(paths[1], {
+        "title": "English Song", "artist": "Some Artist",
+        "album": "First Album", "genre": "Pop", "track_no": "2"})
+    import time as _time
+    now = _time.time()
+    library.record_play(paths[1], when=now)
+    library.record_play(paths[1], when=now)
+    library.record_play(paths[2], when=now - 40 * 86400)
+    smart = library.smart_playlist_tracks(
+        {"artist": "Some Artist", "min_plays": 1}, now=now)
+    check("smart playlist by artist + min plays",
+          len(smart) == 2 and smart[0]["path"] == paths[1])
+    stale = library.smart_playlist_tracks(
+        {"not_played_days": 30}, now=now)
+    check("smart playlist not played in 30 days",
+          paths[1] not in [t["path"] for t in stale]
+          and paths[2] in [t["path"] for t in stale])
+    pid, count = library.create_smart_playlist(
+        "ذكية تجريبية", {"genre": "Pop", "limit": 10})
+    check("smart playlist created with rules saved",
+          count == 2 and len(library.playlist_paths(pid)) == 2
+          and library.refresh_smart_playlist(pid) == 2)
+
+    # مكرر: نسخة من نفس الأغنية في فولدر تاني
+    library.set_favorite(paths[1], True)  # الأصل يفضل، النسخة زيادة
+    dup_dir = os.path.join(root, "dupmusic")
+    os.makedirs(dup_dir, exist_ok=True)
+    dup_path = os.path.join(dup_dir, "english-copy.wav")
+    shutil.copyfile(paths[1], dup_path)
+    library.scan_folders([dup_dir])
+    groups = library.find_duplicates()
+    check("duplicates detected by title/artist/duration",
+          len(groups) == 1 and len(groups[0]["extras"]) == 1)
+    dest = os.path.join(root, "SonaDuplicates")
+    moved = library.move_duplicates(groups[0]["extras"], dest)
+    check("duplicate extras moved to folder, not deleted",
+          len(moved) == 1 and os.path.isfile(moved[0][1])
+          and not os.path.isfile(moved[0][0])
+          and library.find_duplicates() == [])
+
+    stats = library.listening_stats(now=now)
+    check("listening stats top artist/track/plays",
+          stats["top_artist"] == "Some Artist"
+          and stats["total_plays"] == 3
+          and stats["estimated_seconds"] > 0
+          and len(stats["per_day"]) == 7
+          and stats["per_day"][-1]["plays"] == 2)
+    library.close()
+
+    # --- اختصارات عامة بمحاكاة user32 ---
+    class FakeUser32:
+        def __init__(self):
+            self.registered = []
+        def RegisterHotKey(self, hwnd, hid, mods, vk):
+            self.registered.append(hid)
+            return 1
+        def UnregisterHotKey(self, hwnd, hid):
+            self.registered.remove(hid)
+            return 1
+
+    fake = FakeUser32()
+    hk = hotkeys.GlobalHotkeys(123, user32=fake)
+    check("global hotkeys register/unregister (mocked user32)",
+          hk.register() == ["toggle", "next", "previous"]
+          and hotkeys.action_for_hotkey_id(2) == "next")
+    hk.unregister()
+    check("global hotkeys unregistered cleanly", fake.registered == [])
+
+
 def main():
     root = tempfile.mkdtemp(prefix="sona-test-")
     try:
         music, paths = test_library(root)
-        test_lyrics(music, paths)
         test_downloader(root)
         test_ffmpeg_and_fallback(root)
         test_library_extras(root, music, paths)
         test_queue()
         test_updater()
+        test_paths_and_themes(root)
+        test_v120_features(root, music, paths)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("\n%d passed, %d failed" % (PASSED, len(FAILED)))

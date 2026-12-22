@@ -40,16 +40,31 @@ class FfmpegDownloadError(Exception):
     """فشل تنزيل/تجهيز أداة الدمج — الرسالة عربي جاهزة للعرض."""
 
 
-def local_ffmpeg_dir(data_dir=None):
-    """فولدر ffmpeg المحلي جوه بيانات البرنامج
-    (%APPDATA%\\SonaWindows\\ffmpeg، وقابل للاختبار بـSONA_WINDOWS_DATA
-    أو تمرير data_dir)."""
+def local_ffmpeg_dir(data_dir=None, ffmpeg_dir=None):
+    """فولدر ffmpeg المحلي. الأولوية لمسار التحميل المختار بره C
+    (ffmpeg_dir، زي D:\\SonaDownloads\\ffmpeg) عشان الأداة ما تاخدش
+    مساحة من C، وبعده فولدر بيانات البرنامج كاحتياطي/توافق قديم."""
+    if ffmpeg_dir:
+        return ffmpeg_dir
     return os.path.join(data_dir or default_data_dir(), "ffmpeg")
 
 
-def local_ffmpeg_path(data_dir=None):
-    """مسار ffmpeg اللي نزّلناه قبل كده، أو None."""
-    folder = local_ffmpeg_dir(data_dir)
+def local_ffmpeg_path(data_dir=None, ffmpeg_dir=None):
+    """مسار ffmpeg اللي نزّلناه قبل كده، أو None. بيدوّر في مسار
+    التحميل المختار الأول، وبعده مكان البيانات القديم عشان اللي
+    نزّل الأداة قبل كده ما ينزّلهاش تاني."""
+    folders = [local_ffmpeg_dir(data_dir, ffmpeg_dir)]
+    legacy = os.path.join(data_dir or default_data_dir(), "ffmpeg")
+    if legacy not in folders:
+        folders.append(legacy)
+    for folder in folders:
+        found = _ffmpeg_in(folder)
+        if found:
+            return found
+    return None
+
+
+def _ffmpeg_in(folder):
     for candidate in (os.path.join(folder, "ffmpeg.exe"),
                       os.path.join(folder, "bin", "ffmpeg.exe"),
                       os.path.join(folder, "ffmpeg"),
@@ -59,14 +74,15 @@ def local_ffmpeg_path(data_dir=None):
     return None
 
 
-def ffmpeg_path(data_dir=None):
-    """أحسن ffmpeg متاح: اللي نزّلناه جوه البرنامج الأول (معروف
+def ffmpeg_path(data_dir=None, ffmpeg_dir=None):
+    """أحسن ffmpeg متاح: اللي نزّلناه في مسار التحميل الأول (معروف
     ومجرّب)، وبعده اللي على الجهاز في الـPATH. None لو مفيش."""
-    return local_ffmpeg_path(data_dir) or shutil.which("ffmpeg")
+    return local_ffmpeg_path(data_dir, ffmpeg_dir) or \
+        shutil.which("ffmpeg")
 
 
-def ffmpeg_available(data_dir=None):
-    return ffmpeg_path(data_dir) is not None
+def ffmpeg_available(data_dir=None, ffmpeg_dir=None):
+    return ffmpeg_path(data_dir, ffmpeg_dir) is not None
 
 
 def verify_ffmpeg(path, runner=None):
@@ -115,13 +131,14 @@ def _extract_archive(archive_path, dest_dir, runner=None):
 
 
 def download_ffmpeg(progress_hook=None, data_dir=None, opener=None,
-                    extract_fn=None, runner=None, verify=True):
+                    extract_fn=None, runner=None, verify=True,
+                    ffmpeg_dir=None):
     """ينزّل ffmpeg مرة واحدة لفولدر بيانات البرنامج ويرجع مساره.
 
     progress_hook(pct, text) اختياري للواجهة. أي فشل بيرمي
     FfmpegDownloadError برسالة عربي، والبرنامج يفضل شغال بالصوت
     والفيديو 360. opener/extract_fn/runner للحقن في الاختبارات."""
-    folder = local_ffmpeg_dir(data_dir)
+    folder = local_ffmpeg_dir(data_dir, ffmpeg_dir)
     os.makedirs(folder, exist_ok=True)
     archive_path = os.path.join(folder, "ffmpeg-download.7z.part")
     extract_dir = os.path.join(folder, "_extract")
@@ -363,7 +380,12 @@ def build_ydl_opts(choice, settings, progress_hook=None):
     is_audio = choice["kind"] in ("audio", "mp3")
     folder = settings.get("audio_dir") if is_audio \
         else settings.get("video_dir")
-    folder = folder or os.path.expanduser("~")
+    if not folder:
+        # مفيش تحميل صامت على C ولا على فولدر البيت: الواجهة لازم
+        # تكون حددت مسار (قرص غير C أو اختيار المستخدم) قبل التحميل.
+        raise ValueError(
+            "مسار التحميل مش متحدد. اختار فولدر التحميل الأول "
+            "(يفضّل بره قرص C) من قسم التنزيلات أو الإعدادات.")
     os.makedirs(folder, exist_ok=True)
     opts = {
         "format": choice["id"],
@@ -532,7 +554,29 @@ def fetch_info(url, ydl_factory=None):
 
 
 def download(url, choice, settings, progress_hook=None, ydl_factory=None):
-    """يحمّل ويرجع مسار الملف الناتج."""
+    """يحمّل ويرجع مسار الملف الناتج.
+
+    فيديو 360 الاحتياطي (android_vr) ممكن يوتيوب يرفضه بـ403 على
+    بعض الاتصالات (اتأكدنا من IP مركز بيانات): لو فشل وأداة الدمج
+    موجودة، بنعيد المحاولة تلقائياً بصيغة دمج بنفس الجودة."""
+    try:
+        return _download_once(url, choice, settings, progress_hook,
+                              ydl_factory)
+    except Exception:
+        have_ffmpeg = bool(settings.get("ffmpeg_location")) or \
+            shutil.which("ffmpeg")
+        if choice.get("client") == "android_vr" and have_ffmpeg:
+            height = int(choice.get("height") or 360)
+            retry = dict(choice, kind="video_merge", client="",
+                         id="bv*[height<=%d]+ba/b[height<=%d]"
+                            % (height, height))
+            return _download_once(url, retry, settings, progress_hook,
+                                  ydl_factory)
+        raise
+
+
+def _download_once(url, choice, settings, progress_hook=None,
+                   ydl_factory=None):
     factory = ydl_factory or _default_ydl_factory
     opts = _apply_extra_args(build_ydl_opts(choice, settings, progress_hook))
     with factory(opts) as ydl:
@@ -581,3 +625,113 @@ def extract_url(text):
     """يلقط أول لينك من نص ملصوق (ممكن يكون حواليه كلام)."""
     match = _URL_RE.search(text or "")
     return match.group(0).rstrip(").,") if match else (text or "").strip()
+
+
+def extract_urls(text):
+    """كل اللينكات من نص ملصوق (كذا لينك لقائمة الانتظار)."""
+    urls = []
+    for match in _URL_RE.finditer(text or ""):
+        url = match.group(0).rstrip(").,")
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def is_playlist_url(url):
+    text = (url or "").lower()
+    return "list=" in text or "/playlist" in text
+
+
+def fetch_playlist(url, ydl_factory=None, limit=200):
+    """عناصر بلاي ليست (يوتيوب أو غيره) من غير تحميل:
+    [{'url','title','channel'}]. لو اللينك فيديو واحد يرجع عنصر واحد."""
+    factory = ydl_factory or _default_ydl_factory
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True,
+            "extract_flat": True, "playlistend": int(limit)}
+    with factory(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    entries = [e for e in (info.get("entries") or []) if e] \
+        if info.get("_type") == "playlist" or info.get("entries") else []
+    if not entries:
+        return [{"url": info.get("webpage_url") or url,
+                 "title": info.get("title") or "",
+                 "channel": info.get("channel") or
+                 info.get("uploader") or ""}]
+    out = []
+    for entry in entries:
+        entry_url = entry.get("url") or entry.get("webpage_url") or ""
+        if entry_url and not entry_url.startswith("http"):
+            entry_url = "https://www.youtube.com/watch?v=" + entry_url
+        if entry_url:
+            out.append({"url": entry_url,
+                        "title": entry.get("title") or "",
+                        "channel": entry.get("channel") or
+                        entry.get("uploader") or
+                        info.get("channel") or ""})
+    return out
+
+
+def choose_option(options, preference):
+    """يختار صيغة من خيارات فيديو حسب تفضيل قائمة الانتظار:
+    preference = {'kind': 'audio'|'video'|'mp3', 'height': رقم اختياري}.
+    للفيديو: أقرب جودة مطلوبة أو الأعلى المتاحة (دمج أو 360)."""
+    if not options:
+        return None
+    preference = preference or {}
+    kind = preference.get("kind") or "video"
+    if kind == "audio":
+        audio = [o for o in options if o["kind"] == "audio"]
+        return audio[0] if audio else options[0]
+    if kind == "mp3":
+        mp3 = [o for o in options if o["kind"] == "mp3"]
+        if mp3:
+            return mp3[0]
+        audio = [o for o in options if o["kind"] == "audio"]
+        return audio[0] if audio else options[0]
+    videos = [o for o in options
+              if o["kind"] in ("video", "video_merge")]
+    if not videos:
+        return options[0]
+    wanted = int(preference.get("height") or 0)
+    if wanted:
+        at_or_below = [o for o in videos if (o["height"] or 0) <= wanted]
+        if at_or_below:
+            return max(at_or_below, key=lambda o: o["height"] or 0)
+    return max(videos, key=lambda o: o["height"] or 0)
+
+
+class DownloadQueue:
+    """قائمة انتظار تحميلات: كذا لينك أو بلاي ليست كاملة،
+    بتتنفذ واحد ورا التاني. المنطق نقي وقابل للاختبار، والواجهة
+    بتشغّل العمال وبتحدّث الحالة."""
+
+    def __init__(self):
+        self.jobs = []  # {url,title,channel,preference,status,path,error}
+
+    def add(self, url, preference=None, title="", channel=""):
+        job = {"url": url, "title": title, "channel": channel,
+               "preference": preference or {"kind": "video"},
+               "status": "waiting", "path": "", "error": ""}
+        self.jobs.append(job)
+        return job
+
+    def add_many(self, items, preference=None):
+        return [self.add(item["url"], preference,
+                         item.get("title", ""), item.get("channel", ""))
+                for item in items]
+
+    def next_waiting(self):
+        for job in self.jobs:
+            if job["status"] == "waiting":
+                return job
+        return None
+
+    def counts(self):
+        out = {"waiting": 0, "downloading": 0, "done": 0, "failed": 0}
+        for job in self.jobs:
+            out[job["status"]] = out.get(job["status"], 0) + 1
+        return out
+
+    def clear_finished(self):
+        self.jobs = [j for j in self.jobs
+                     if j["status"] in ("waiting", "downloading")]
