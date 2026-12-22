@@ -1,30 +1,227 @@
 """قسم التحميل: لينك (يوتيوب وغيره) -> ملف على الجهاز عبر yt-dlp.
 
-من غير ffmpeg مضمّن (حجمه ضخم): بنختار صيغ أصلية ما تحتاجش دمج
-ولا تحويل — فيديو MP4 progressive (صوت وصورة في ملف واحد) أو صوت
-بصيغته الأصلية. لو ffmpeg موجود على جهاز المستخدم بنستخدمه اختيارياً
-لدمج جودات أعلى أو تحويل الصوت MP3، والواجهة بتوضّح ده بصراحة.
+يوتيوب بقى DASH: الصورة والصوت ملفين منفصلين، والفيديو بجوداته
+محتاج دمج بـffmpeg (اتأكدنا تجريبياً: العميل الافتراضي بيرجع صفر
+صيغة progressive). عشان كده:
+- خيارات جودات الفيديو بالدمج وMP3 بتظهر دايماً، ومكتوب عليها لو
+  أداة الدمج لسه مش موجودة؛ اختيارها بينزّل ffmpeg مرة واحدة الأول.
+- ffmpeg مش مضمّن في الـEXE (حجمه ضخم)، بيتنزّل عند أول استخدام من
+  gyan.dev (نسخة essentials الرسمية المعروفة، حوالي 37 ميجا مضغوطة)
+  وبيتحفظ في فولدر بيانات البرنامج، فالبرنامج نفسه يفضل خفيف.
+- فيديو 360p MP4 جاهز من غير دمج بييجي من عميل android_vr كاحتياطي
+  لما الصيغ ما فيهاش progressive، فالفيديو موجود دايماً حتى قبل
+  تنزيل أداة الدمج.
 """
 import os
 import re
 import shlex
 import shutil
+import subprocess
+import urllib.request
+
+from .library import default_data_dir
 
 # أوامر yt-dlp الإضافية الممنوعة في حقل "أمر مخصص" (تنفيذ أوامر نظام).
 _FORBIDDEN_ARGS = ("--exec", "--exec-before-download", "--external-downloader",
                    "--config-location", "--plugin-dirs", "--load-info-json",
                    "--batch-file", "-a", "--cookies-from-browser")
 
+# مصدر ffmpeg: نسخة essentials الثابتة من gyan.dev (البيلدات الرسمية
+# المعروفة لويندوز). اللينك ده دايماً بيشاور على أحدث إصدار مستقر،
+# والحجم المضغوط حوالي 37 ميجا (اتقاس 2026-12-22: 36,671,021 بايت).
+# اخترناه بدل BtbN لأن zip بتاعهم فوق 200 ميجا.
+FFMPEG_DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/" \
+                      "ffmpeg-release-essentials.7z"
+FFMPEG_DOWNLOAD_SIZE_MB = 37
+FFMPEG_SOURCE_NAME = "gyan.dev (essentials)"
 
-def ffmpeg_available():
-    return shutil.which("ffmpeg") is not None
+
+class FfmpegDownloadError(Exception):
+    """فشل تنزيل/تجهيز أداة الدمج — الرسالة عربي جاهزة للعرض."""
+
+
+def local_ffmpeg_dir(data_dir=None):
+    """فولدر ffmpeg المحلي جوه بيانات البرنامج
+    (%APPDATA%\\SonaWindows\\ffmpeg، وقابل للاختبار بـSONA_WINDOWS_DATA
+    أو تمرير data_dir)."""
+    return os.path.join(data_dir or default_data_dir(), "ffmpeg")
+
+
+def local_ffmpeg_path(data_dir=None):
+    """مسار ffmpeg اللي نزّلناه قبل كده، أو None."""
+    folder = local_ffmpeg_dir(data_dir)
+    for candidate in (os.path.join(folder, "ffmpeg.exe"),
+                      os.path.join(folder, "bin", "ffmpeg.exe"),
+                      os.path.join(folder, "ffmpeg"),
+                      os.path.join(folder, "bin", "ffmpeg")):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def ffmpeg_path(data_dir=None):
+    """أحسن ffmpeg متاح: اللي نزّلناه جوه البرنامج الأول (معروف
+    ومجرّب)، وبعده اللي على الجهاز في الـPATH. None لو مفيش."""
+    return local_ffmpeg_path(data_dir) or shutil.which("ffmpeg")
+
+
+def ffmpeg_available(data_dir=None):
+    return ffmpeg_path(data_dir) is not None
+
+
+def verify_ffmpeg(path, runner=None):
+    """يتأكد إن الملف ffmpeg شغال فعلاً (ffmpeg -version)."""
+    if not path or not os.path.isfile(path):
+        return False
+    run = runner or subprocess.run
+    try:
+        result = run([path, "-version"], capture_output=True,
+                     text=True, timeout=20)
+    except Exception:
+        return False
+    output = (getattr(result, "stdout", "") or "") + \
+        (getattr(result, "stderr", "") or "")
+    return getattr(result, "returncode", 1) == 0 and \
+        "ffmpeg version" in output.lower()
+
+
+def _extract_archive(archive_path, dest_dir, runner=None):
+    """يفك أرشيف .7z: بأداة tar المدمجة في ويندوز 10/11، ولو فشلت
+    بمكتبة py7zr لو متاحة. بيرمي FfmpegDownloadError برسالة واضحة."""
+    os.makedirs(dest_dir, exist_ok=True)
+    run = runner or subprocess.run
+    tar = shutil.which("tar")
+    if tar:
+        try:
+            result = run([tar, "-xf", archive_path, "-C", dest_dir],
+                         capture_output=True, text=True, timeout=300)
+            if getattr(result, "returncode", 1) == 0:
+                return
+        except Exception:
+            pass
+    try:
+        import py7zr
+    except Exception:
+        raise FfmpegDownloadError(
+            "نزّلت أداة الدمج بس معرفتش أفك ضغطها على جهازك. "
+            "جرّب تاني، أو ثبّت ffmpeg بنفسك من gyan.dev "
+            "والبرنامج هيشوفه لوحده.")
+    try:
+        with py7zr.SevenZipFile(archive_path, mode="r") as archive:
+            archive.extractall(path=dest_dir)
+    except Exception as exc:
+        raise FfmpegDownloadError(
+            "نزّلت أداة الدمج بس فك ضغطها فشل (%s). جرّب تاني." % exc)
+
+
+def download_ffmpeg(progress_hook=None, data_dir=None, opener=None,
+                    extract_fn=None, runner=None, verify=True):
+    """ينزّل ffmpeg مرة واحدة لفولدر بيانات البرنامج ويرجع مساره.
+
+    progress_hook(pct, text) اختياري للواجهة. أي فشل بيرمي
+    FfmpegDownloadError برسالة عربي، والبرنامج يفضل شغال بالصوت
+    والفيديو 360. opener/extract_fn/runner للحقن في الاختبارات."""
+    folder = local_ffmpeg_dir(data_dir)
+    os.makedirs(folder, exist_ok=True)
+    archive_path = os.path.join(folder, "ffmpeg-download.7z.part")
+    extract_dir = os.path.join(folder, "_extract")
+    open_url = opener or urllib.request.urlopen
+
+    def report(pct, text):
+        if progress_hook:
+            progress_hook(pct, text)
+
+    try:
+        report(0, "بنزّل أداة الدمج ffmpeg من %s (حوالي %d ميجا، "
+                  "مرة واحدة بس)…" % (FFMPEG_SOURCE_NAME,
+                                       FFMPEG_DOWNLOAD_SIZE_MB))
+        request = urllib.request.Request(
+            FFMPEG_DOWNLOAD_URL, headers={"User-Agent": "SonaWindows"})
+        downloaded = 0
+        total = 0
+        with open_url(request, timeout=60) as response:
+            headers = getattr(response, "headers", {}) or {}
+            try:
+                total = int(headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            with open(archive_path, "wb") as out:
+                while True:
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        report(min(95, downloaded * 95 // total),
+                               "بنزّل أداة الدمج… %.1f من %.1f ميجا"
+                               % (downloaded / 1048576.0,
+                                  total / 1048576.0))
+        if downloaded < 1024 * 1024:
+            raise FfmpegDownloadError(
+                "تنزيل أداة الدمج وقف بدري (وصل %d بايت بس). "
+                "اتأكد من النت وجرّب تاني." % downloaded)
+        if total and downloaded != total:
+            raise FfmpegDownloadError(
+                "تنزيل أداة الدمج ناقص (وصل %.1f من %.1f ميجا). "
+                "جرّب تاني." % (downloaded / 1048576.0,
+                                 total / 1048576.0))
+        report(96, "خلص التنزيل، بفك الضغط وبجهّز الأداة…")
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        (extract_fn or _extract_archive)(archive_path, extract_dir)
+        found = None
+        for base, _dirs, files in os.walk(extract_dir):
+            for name in files:
+                if name.lower() in ("ffmpeg.exe", "ffmpeg"):
+                    found = os.path.join(base, name)
+                    break
+            if found:
+                break
+        if not found:
+            raise FfmpegDownloadError(
+                "نزّلت أداة الدمج وفكيتها بس ملقيتش ffmpeg جواها. "
+                "جرّب تاني بعد شوية.")
+        target = os.path.join(folder, os.path.basename(found))
+        shutil.copyfile(found, target)
+        # ffprobe جنبه مفيد لـyt-dlp في بعض الحالات
+        probe = os.path.join(os.path.dirname(found),
+                             "ffprobe" + os.path.splitext(found)[1])
+        if os.path.isfile(probe):
+            shutil.copyfile(probe, os.path.join(
+                folder, os.path.basename(probe)))
+        if verify and not verify_ffmpeg(target, runner=runner):
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            raise FfmpegDownloadError(
+                "أداة الدمج نزلت بس ما اشتغلتش على جهازك. "
+                "جرّب تاني، ولو فضلت كده ثبّت ffmpeg بنفسك من "
+                "gyan.dev والبرنامج هيشوفه لوحده.")
+        report(100, "✅ أداة الدمج جاهزة، جودات الفيديو العالية "
+                    "وMP3 بقوا متاحين.")
+        return target
+    except FfmpegDownloadError:
+        raise
+    except Exception as exc:
+        raise FfmpegDownloadError(
+            "تنزيل أداة الدمج فشل (%s). اتأكد من النت وجرّب تاني — "
+            "لحد ما تنزل، الصوت والفيديو 360 شغالين عادي." % exc)
+    finally:
+        for junk in (archive_path,):
+            try:
+                if os.path.isfile(junk):
+                    os.remove(junk)
+            except OSError:
+                pass
+        shutil.rmtree(extract_dir, ignore_errors=True)
 
 
 def _size(fmt):
     return fmt.get("filesize") or fmt.get("filesize_approx") or 0
 
 
-def _label(fmt, kind):
+def _label(fmt, kind, have_ffmpeg=True):
     ext = (fmt.get("ext") or "?").upper()
     if kind == "audio":
         abr = fmt.get("abr") or fmt.get("tbr") or 0
@@ -36,7 +233,8 @@ def _label(fmt, kind):
     size_text = (" — %.1f م.ب" % (size / 1048576.0)) if size else ""
     note = ""
     if kind == "video_merge":
-        note = " (يحتاج ffmpeg للدمج)"
+        note = " (دمج بـffmpeg)" if have_ffmpeg else \
+            " (محتاج أداة الدمج ffmpeg — هتنزّل مرة واحدة)"
     return "%s %s%s%s" % (quality, ext, size_text, note)
 
 
@@ -45,8 +243,11 @@ def format_options(info, have_ffmpeg=False):
 
     كل اختيار dict: id (قيمة format لـyt-dlp)، kind
     (video/audio/video_merge/mp3)، label عربي، ext، height، size،
-    needs_ffmpeg. الترتيب: فيديو من الأعلى جودة، بعده صوت، وMP3
-    في الآخر لو ffmpeg موجود.
+    needs_ffmpeg، وclient لو الصيغة جاية من عميل احتياطي (android_vr).
+    الترتيب: فيديو من الأعلى جودة، بعده صوت، وMP3 في الآخر.
+    خيارات الدمج وMP3 بتظهر دايماً حتى لو ffmpeg مش موجود لسه —
+    مكتوب عليها إنها محتاجة أداة الدمج، واختيارها بينزّلها الأول —
+    بدل ما تختفي في صمت والمستخدم يشوف صوت بس.
     """
     formats = [f for f in (info.get("formats") or []) if f.get("url")]
     progressive, audio_only, video_only = [], [], []
@@ -75,10 +276,12 @@ def format_options(info, have_ffmpeg=False):
             "id": str(fmt["format_id"]), "kind": "video",
             "label": "🎬 فيديو " + _label(fmt, "video"),
             "ext": fmt.get("ext") or "mp4", "height": height,
-            "size": _size(fmt), "needs_ffmpeg": False})
+            "size": _size(fmt), "needs_ffmpeg": False,
+            "client": fmt.get("_fallback_client") or ""})
 
-    # جودات أعلى منفصلة الصوت والصورة — بس لو ffmpeg موجود للدمج
-    if have_ffmpeg and video_only and audio_only:
+    # جودات منفصلة الصوت والصورة محتاجة دمج — بتظهر دايماً،
+    # والليبل بيقول لو أداة الدمج لسه هتنزّل
+    if video_only and audio_only:
         best_audio = max(audio_only, key=lambda f: f.get("abr") or 0)
         seen_heights = {o["height"] for o in options}
         by_height = {}
@@ -94,10 +297,11 @@ def format_options(info, have_ffmpeg=False):
             options.append({
                 "id": "%s+%s" % (fmt["format_id"], best_audio["format_id"]),
                 "kind": "video_merge",
-                "label": "🎬 فيديو " + _label(fmt, "video_merge"),
+                "label": "🎬 فيديو " + _label(fmt, "video_merge",
+                                              have_ffmpeg=have_ffmpeg),
                 "ext": "mp4", "height": height,
                 "size": _size(fmt) + _size(best_audio),
-                "needs_ffmpeg": True})
+                "needs_ffmpeg": True, "client": ""})
         options.sort(key=lambda o: -(o["height"] or 0))
 
     # صوت بس بصيغته الأصلية: الأفضل لكل صيغة
@@ -113,15 +317,18 @@ def format_options(info, have_ffmpeg=False):
             "id": str(fmt["format_id"]), "kind": "audio",
             "label": "🎵 صوت بس " + _label(fmt, "audio"),
             "ext": ext, "height": 0, "size": _size(fmt),
-            "needs_ffmpeg": False})
+            "needs_ffmpeg": False, "client": ""})
     audio_opts.sort(key=lambda o: -(o["size"] or 0))
     options.extend(audio_opts)
 
-    if have_ffmpeg and audio_only:
+    if audio_only:
         options.append({
             "id": "bestaudio/best", "kind": "mp3",
-            "label": "🎵 صوت MP3 (تحويل بـffmpeg)",
-            "ext": "mp3", "height": 0, "size": 0, "needs_ffmpeg": True})
+            "label": "🎵 صوت MP3 (تحويل بـffmpeg)" if have_ffmpeg else
+                     "🎵 صوت MP3 (محتاج أداة الدمج ffmpeg — "
+                     "هتنزّل مرة واحدة)",
+            "ext": "mp3", "height": 0, "size": 0, "needs_ffmpeg": True,
+            "client": ""})
 
     if not options and info.get("url"):
         # لينك مباشر لملف واحد من غير قائمة صيغ
@@ -151,7 +358,8 @@ def parse_extra_args(text):
 def build_ydl_opts(choice, settings, progress_hook=None):
     """إعدادات yt-dlp لاختيار معين. settings مفاتيحها:
     video_dir, audio_dir, rate_limit_kbps, proxy, subtitles (bool),
-    subtitle_langs, extra_args (نص)، have_ffmpeg (bool)."""
+    subtitle_langs, extra_args (نص)، ffmpeg_location (مسار
+    ffmpeg المحلي أو فولدره، عشان yt-dlp يلاقيه حتى لو مش في الـPATH)."""
     is_audio = choice["kind"] in ("audio", "mp3")
     folder = settings.get("audio_dir") if is_audio \
         else settings.get("video_dir")
@@ -168,6 +376,13 @@ def build_ydl_opts(choice, settings, progress_hook=None):
     }
     if progress_hook:
         opts["progress_hooks"] = [progress_hook]
+    if settings.get("ffmpeg_location"):
+        opts["ffmpeg_location"] = settings["ffmpeg_location"]
+    if choice.get("client"):
+        # الصيغة دي جاية من عميل احتياطي (android_vr لليوتيوب 360p)،
+        # لازم نطلبها بنفس العميل وإلا yt-dlp مش هيلاقيها
+        opts["extractor_args"] = {
+            "youtube": {"player_client": [choice["client"]]}}
     rate = settings.get("rate_limit_kbps") or 0
     if rate:
         opts["ratelimit"] = int(rate) * 1024
@@ -241,8 +456,29 @@ def _default_ydl_factory(opts):
     return YoutubeDL(opts)
 
 
+def _is_youtube(url, info):
+    extractor = (info.get("extractor_key") or info.get("extractor")
+                 or "").lower()
+    if extractor.startswith("youtube"):
+        return True
+    host = re.sub(r"^https?://(www\.|m\.)?", "", url or "").lower()
+    return host.startswith(("youtube.com/", "youtu.be/",
+                            "youtube-nocookie.com/"))
+
+
+def _has_progressive(formats):
+    return any((f.get("vcodec") or "none") != "none"
+               and (f.get("acodec") or "none") != "none" and f.get("url")
+               for f in formats or [])
+
+
 def fetch_info(url, ydl_factory=None):
-    """معلومات الفيديو من غير تحميل: عنوان/قناة/مدة/صورة/صيغ."""
+    """معلومات الفيديو من غير تحميل: عنوان/قناة/مدة/صورة/صيغ.
+
+    لو يوتيوب والصيغ ما فيهاش progressive (صوت+صورة في ملف واحد،
+    وده الطبيعي دلوقتي مع DASH)، بنجيب كمان صيغة 360p MP4 الجاهزة
+    من عميل android_vr عشان الفيديو يبقى متاح فوراً من غير دمج.
+    العميل الإضافي ليوتيوب بس، وفشله صامت (الصوت والدمج موجودين)."""
     factory = ydl_factory or _default_ydl_factory
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
             "skip_download": True}
@@ -253,6 +489,33 @@ def fetch_info(url, ydl_factory=None):
         if not entries:
             raise ValueError("اللينك ده قائمة فاضية أو مش متاحة")
         info = entries[0]
+    formats = list(info.get("formats") or [])
+    if _is_youtube(url, info) and formats and \
+            not _has_progressive(formats):
+        try:
+            fallback_opts = dict(opts)
+            fallback_opts["extractor_args"] = {
+                "youtube": {"player_client": ["android_vr"]}}
+            with factory(fallback_opts) as ydl:
+                extra = ydl.extract_info(url, download=False)
+            known = {(str(f.get("format_id")), f.get("height"),
+                      f.get("ext")) for f in formats}
+            for fmt in extra.get("formats") or []:
+                key = (str(fmt.get("format_id")), fmt.get("height"),
+                       fmt.get("ext"))
+                if key in known:
+                    continue
+                if (fmt.get("vcodec") or "none") != "none" and \
+                        (fmt.get("acodec") or "none") != "none" and \
+                        fmt.get("url"):
+                    fmt = dict(fmt)
+                    fmt["_fallback_client"] = "android_vr"
+                    formats.append(fmt)
+                    known.add(key)
+        except Exception:
+            pass  # الاحتياطي اختياري، الأساسي وصل خلاص
+    info = dict(info)
+    info["formats"] = formats
     return {
         "id": info.get("id") or "",
         "title": info.get("title") or "من غير عنوان",

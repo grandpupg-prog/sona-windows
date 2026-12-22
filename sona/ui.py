@@ -4,8 +4,8 @@ import os
 import urllib.request
 import webbrowser
 
-from PySide6.QtCore import (QFileSystemWatcher, Qt, QThread, QTimer,
-                            QUrl, Signal)
+from PySide6.QtCore import (QFileSystemWatcher, QObject, Qt, QThread,
+                            QTimer, QUrl, Signal)
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, UPSTREAM_BASELINE, UPSTREAM_REPO, VERSION
+from . import applog
 from . import backup as backup_mod
 from . import downloader
 from . import library as lib
@@ -155,6 +156,32 @@ class DownloadWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class FfmpegWorker(QThread):
+    """تنزيل أداة الدمج ffmpeg مرة واحدة في الخلفية."""
+    progress = Signal(int, str)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, data_dir):
+        super().__init__()
+        self.data_dir = data_dir
+
+    def run(self):
+        try:
+            path = downloader.download_ffmpeg(
+                progress_hook=lambda pct, text: self.progress.emit(pct, text),
+                data_dir=self.data_dir)
+            self.done.emit(path)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class ErrorBridge(QObject):
+    """جسر آمن بين معالج الأخطاء العام والواجهة (ممكن يتنادى من
+    أي thread، والإشارة بتوصل لthread الواجهة)."""
+    error = Signal(str, str)  # message, log_path
+
+
 class ChannelCheckWorker(QThread):
     found = Signal(dict, dict)   # channel, video
     finished_all = Signal(int)
@@ -224,6 +251,8 @@ class MainWindow(QMainWindow):
         self._notice = None
         self._fetch_worker = None
         self._download_worker = None
+        self._ffmpeg_worker = None
+        self._pending_after_ffmpeg = None
         self._channel_worker = None
         self._lyrics_worker = None
         self._dl_info = None
@@ -243,6 +272,14 @@ class MainWindow(QMainWindow):
         self.player.mediaStatusChanged.connect(self._on_media_status)
         self.player.playbackStateChanged.connect(self._on_state)
 
+        # سجل أخطاء: أي استثناء غير متوقع يتكتب في ملف log وتظهر
+        # رسالة عربي بدل ما البرنامج يقفل في صمت
+        self._error_bridge = ErrorBridge(self)
+        self._error_bridge.error.connect(self._show_unexpected_error)
+        applog.install_excepthook(
+            data_dir=self.library.data_dir,
+            on_error=lambda msg, path: self._error_bridge.error.emit(
+                msg, path or ""))
         self._build_ui()
         self._apply_style()
         self._restore_settings()
@@ -653,16 +690,7 @@ class MainWindow(QMainWindow):
         self.dl_sub_langs.setText(
             self.library.get_setting("dl_subtitle_langs", "ar,en"))
         self.dl_extra.setText(self.library.get_setting("dl_extra_args", ""))
-        if downloader.ffmpeg_available():
-            self.ffmpeg_label.setText(
-                "✅ ffmpeg موجود على جهازك: جودات الفيديو العالية "
-                "المنفصلة والتحويل لـMP3 متاحين في قسم التنزيلات.")
-        else:
-            self.ffmpeg_label.setText(
-                "ℹ️ ffmpeg مش موجود على جهازك، ومش مضمّن في البرنامج "
-                "عشان حجمه ضخم. التنزيل شغال بصيغ أصلية ما تحتاجش "
-                "دمج ولا تحويل (MP4 جاهز أو صوت بصيغته). لو ثبّت "
-                "ffmpeg هتظهر جودات أعلى وخيار MP3 لوحدهم.")
+        self._refresh_ffmpeg_ui()
         self.excluded_list.clear()
         for folder in self.library.get_setting("excluded_folders", []):
             self.excluded_list.addItem(folder)
@@ -818,16 +846,7 @@ class MainWindow(QMainWindow):
         self.dl_sub_langs.setText(
             self.library.get_setting("dl_subtitle_langs", "ar,en"))
         self.dl_extra.setText(self.library.get_setting("dl_extra_args", ""))
-        if downloader.ffmpeg_available():
-            self.ffmpeg_label.setText(
-                "✅ ffmpeg موجود على جهازك: جودات الفيديو العالية "
-                "المنفصلة والتحويل لـMP3 متاحين في قسم التنزيلات.")
-        else:
-            self.ffmpeg_label.setText(
-                "ℹ️ ffmpeg مش موجود على جهازك، ومش مضمّن في البرنامج "
-                "عشان حجمه ضخم. التنزيل شغال بصيغ أصلية ما تحتاجش "
-                "دمج ولا تحويل (MP4 جاهز أو صوت بصيغته). لو ثبّت "
-                "ffmpeg هتظهر جودات أعلى وخيار MP3 لوحدهم.")
+        self._refresh_ffmpeg_ui()
         self.excluded_list.clear()
         for folder in self.library.get_setting("excluded_folders", []):
             self.excluded_list.addItem(folder)
@@ -1502,6 +1521,18 @@ class MainWindow(QMainWindow):
         info_row.addLayout(info_col, 1)
         layout.addLayout(info_row)
 
+        ffmpeg_row = QHBoxLayout()
+        self.dl_ffmpeg_label = QLabel("")
+        self.dl_ffmpeg_label.setWordWrap(True)
+        ffmpeg_row.addWidget(self.dl_ffmpeg_label, 1)
+        self.dl_ffmpeg_button = QPushButton(
+            "⬇ نزّل أداة الدمج ffmpeg (مرة واحدة، حوالي %d ميجا)"
+            % downloader.FFMPEG_DOWNLOAD_SIZE_MB)
+        self.dl_ffmpeg_button.clicked.connect(
+            lambda: self._start_ffmpeg_download())
+        ffmpeg_row.addWidget(self.dl_ffmpeg_button)
+        layout.addLayout(ffmpeg_row)
+
         self.dl_progress = QProgressBar()
         self.dl_progress.setRange(0, 100)
         self.dl_progress.hide()
@@ -1522,6 +1553,91 @@ class MainWindow(QMainWindow):
             self._download_menu)
         layout.addWidget(self.downloads_list, 1)
         return page
+
+
+    # ================= أداة الدمج ffmpeg =================
+    def _ffmpeg_ready(self):
+        return downloader.ffmpeg_available(self.library.data_dir)
+
+    def _refresh_ffmpeg_ui(self):
+        """يحدّث نصوص/زرار أداة الدمج في الإعدادات والتنزيلات."""
+        ready = self._ffmpeg_ready()
+        if ready:
+            text = ("✅ أداة الدمج ffmpeg جاهزة: جودات الفيديو العالية "
+                    "والتحويل لـMP3 متاحين في قسم التنزيلات.")
+        else:
+            text = ("ℹ️ أداة الدمج ffmpeg لسه ما نزلتش. جودات الفيديو "
+                    "العالية وMP3 ظاهرين في قسم التنزيلات، واختيار أي "
+                    "واحدة فيهم هينزّل الأداة مرة واحدة (حوالي %d ميجا "
+                    "من %s) وبعدين يكمل التحميل. لحد ما تنزل، الصوت "
+                    "والفيديو 360p شغالين على طول."
+                    % (downloader.FFMPEG_DOWNLOAD_SIZE_MB,
+                       downloader.FFMPEG_SOURCE_NAME))
+        if hasattr(self, "ffmpeg_label"):
+            self.ffmpeg_label.setText(text)
+        if hasattr(self, "dl_ffmpeg_label"):
+            self.dl_ffmpeg_label.setText(text)
+            self.dl_ffmpeg_button.setVisible(not ready)
+            self.dl_ffmpeg_button.setEnabled(
+                not (self._ffmpeg_worker
+                     and self._ffmpeg_worker.isRunning()))
+
+    def _start_ffmpeg_download(self, pending=None):
+        """ينزّل أداة الدمج في الخلفية؛ pending = (url, choice, info)
+        تحميل مستني الأداة ويبدأ لوحده بعد ما تجهز."""
+        if self._ffmpeg_ready():
+            if pending:
+                self.start_download(*pending)
+            return
+        if self._ffmpeg_worker and self._ffmpeg_worker.isRunning():
+            if pending:
+                self._pending_after_ffmpeg = pending
+            return
+        self._pending_after_ffmpeg = pending
+        self.dl_progress.setValue(0)
+        self.dl_progress.show()
+        self.dl_button.setEnabled(False)
+        self.dl_ffmpeg_button.setEnabled(False)
+        self.dl_status.setText(
+            "بنزّل أداة الدمج ffmpeg (مرة واحدة، حوالي %d ميجا)…"
+            % downloader.FFMPEG_DOWNLOAD_SIZE_MB)
+        self._ffmpeg_worker = FfmpegWorker(self.library.data_dir)
+        self._ffmpeg_worker.progress.connect(self._download_progress)
+        self._ffmpeg_worker.done.connect(self._ffmpeg_done)
+        self._ffmpeg_worker.failed.connect(self._ffmpeg_failed)
+        self._ffmpeg_worker.start()
+
+    def _ffmpeg_done(self, _path):
+        self.dl_progress.hide()
+        self._refresh_ffmpeg_ui()
+        # الليبلات تتحدث (الجودات بقت جاهزة) من غير إعادة جلب معلومات
+        if self._dl_info:
+            self._render_dl_options()
+        pending = self._pending_after_ffmpeg
+        self._pending_after_ffmpeg = None
+        if pending:
+            self.dl_status.setText("✅ أداة الدمج جاهزة، ببدأ التحميل…")
+            self.start_download(*pending)
+        else:
+            self.dl_button.setEnabled(bool(self._dl_options))
+            self.dl_status.setText(
+                "✅ أداة الدمج جاهزة، اختار الجودة ودوس نزّل")
+
+    def _ffmpeg_failed(self, message):
+        self.dl_progress.hide()
+        self._pending_after_ffmpeg = None
+        self._refresh_ffmpeg_ui()
+        self.dl_button.setEnabled(bool(self._dl_options))
+        self.dl_status.setText(
+            "⚠ " + message + " تقدر تنزّل صوت أو فيديو 360p دلوقتي، "
+            "أو تدوس زرار أداة الدمج وتحاول تاني.")
+
+    def _show_unexpected_error(self, message, log_path):
+        text = ("حصل خطأ غير متوقع والبرنامج لسه شغال، ما قفلش.\n\n"
+                + (message or ""))
+        if log_path:
+            text += ("\n\nالتفاصيل اتكتبت في سجل الأخطاء:\n" + log_path)
+        QMessageBox.warning(self, "خطأ غير متوقع", text)
 
     def _paste_and_fetch(self):
         text = QApplication.clipboard().text()
@@ -1544,17 +1660,34 @@ class MainWindow(QMainWindow):
             lambda msg: self.dl_status.setText("⚠ " + msg))
         self._fetch_worker.start()
 
+    def _render_dl_options(self):
+        """يعرض خيارات التحميل من المعلومات الحالية (بيتعاد بعد ما
+        أداة الدمج تجهز عشان الليبلات تتحدث من غير إعادة جلب)."""
+        if not self._dl_info:
+            return
+        current = self.dl_format.currentData() or {}
+        self._dl_options = downloader.format_options(
+            self._dl_info, have_ffmpeg=self._ffmpeg_ready())
+        self.dl_format.clear()
+        for option in self._dl_options:
+            self.dl_format.addItem(option["label"], option)
+        # نرجع لنفس الاختيار لو لسه موجود
+        for i, option in enumerate(self._dl_options):
+            if option["id"] == current.get("id") and \
+                    option["kind"] == current.get("kind"):
+                self.dl_format.setCurrentIndex(i)
+                break
+
     def _download_info_ready(self, info, thumb):
         self._dl_info = info
-        self._dl_options = downloader.format_options(
-            info, have_ffmpeg=downloader.ffmpeg_available())
         self.dl_title.setText(info["title"])
         meta = " · ".join(x for x in [
             info.get("channel"),
             fmt_duration(info.get("duration")) if info.get("duration") else "",
             info.get("extractor")] if x)
-        if not downloader.ffmpeg_available():
-            meta += ("  |  الصيغ دي أصلية من غير دمج (ffmpeg مش موجود)")
+        if not self._ffmpeg_ready():
+            meta += ("  |  الجودات العالية محتاجة أداة الدمج — اختيارها "
+                     "هينزّلها مرة واحدة، أو اختار 360p/صوت على طول")
         self.dl_meta.setText(meta)
         if thumb:
             pix = QPixmap()
@@ -1562,10 +1695,9 @@ class MainWindow(QMainWindow):
             if not pix.isNull():
                 self.dl_thumb.setPixmap(pix.scaled(
                     160, 90, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        self.dl_format.clear()
-        for option in self._dl_options:
-            self.dl_format.addItem(option["label"], option)
-        # الافتراضي: أعلى فيديو MP4، أو صوت لو مفيش فيديو
+        self._render_dl_options()
+        self._refresh_ffmpeg_ui()
+        # الافتراضي: أعلى فيديو، أو صوت لو مفيش فيديو
         self.dl_button.setEnabled(bool(self._dl_options))
         self.dl_status.setText(
             "اختار الصيغة ودوس نزّل" if self._dl_options
@@ -1581,6 +1713,8 @@ class MainWindow(QMainWindow):
             "subtitle_langs": self.library.get_setting(
                 "dl_subtitle_langs", "ar,en"),
             "extra_args": self.library.get_setting("dl_extra_args", ""),
+            "ffmpeg_location": downloader.ffmpeg_path(
+                self.library.data_dir) or "",
         }
 
     def start_download(self, url=None, choice=None, info=None):
@@ -1592,6 +1726,12 @@ class MainWindow(QMainWindow):
         if self._download_worker and self._download_worker.isRunning():
             QMessageBox.information(self, "التنزيلات",
                                     "فيه تنزيل شغال، استنى يخلص.")
+            return
+        if choice.get("needs_ffmpeg") and not self._ffmpeg_ready():
+            # الجودة دي محتاجة دمج: نزّل الأداة مرة واحدة الأول،
+            # والتحميل يبدأ لوحده بعدها
+            self._start_ffmpeg_download(
+                pending=(url, choice, info or self._dl_info or {}))
             return
         self._pending_download = (url, choice, info or self._dl_info or {})
         self.dl_progress.setValue(0)
@@ -2061,6 +2201,8 @@ class MainWindow(QMainWindow):
         self._notice = None
         self._fetch_worker = None
         self._download_worker = None
+        self._ffmpeg_worker = None
+        self._pending_after_ffmpeg = None
         self._channel_worker = None
         self._lyrics_worker = None
         self._dl_info = None

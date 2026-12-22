@@ -295,16 +295,22 @@ def test_downloader(root):
     ]}
     opts = downloader.format_options(info, have_ffmpeg=False)
     kinds = [o["kind"] for o in opts]
-    check("downloader progressive mp4 first, no merge without ffmpeg",
-          opts[0]["id"] == "22" and opts[0]["height"] == 720
-          and "video_merge" not in kinds and "mp3" not in kinds)
+    check("downloader progressive mp4 offered without ffmpeg",
+          any(o["id"] == "22" and o["height"] == 720 for o in opts))
+    check("downloader merge+mp3 shown before ffmpeg, labelled as needing it",
+          any(o["kind"] == "video_merge" and o["height"] == 1080
+              and o["needs_ffmpeg"] and "أداة الدمج" in o["label"]
+              for o in opts)
+          and any(o["kind"] == "mp3" and o["needs_ffmpeg"]
+                  and "أداة الدمج" in o["label"] for o in opts))
     check("downloader audio native formats offered",
           {o["ext"] for o in opts if o["kind"] == "audio"} == {"m4a", "webm"})
     opts_ff = downloader.format_options(info, have_ffmpeg=True)
-    check("downloader merge+mp3 only with ffmpeg",
+    check("downloader merge+mp3 ready labels with ffmpeg",
           any(o["kind"] == "video_merge" and o["height"] == 1080
-              for o in opts_ff)
-          and any(o["kind"] == "mp3" for o in opts_ff))
+              and "هتنزّل" not in o["label"] for o in opts_ff)
+          and any(o["kind"] == "mp3" and "هتنزّل" not in o["label"]
+                  for o in opts_ff))
 
     settings = {"video_dir": os.path.join(root, "vids"),
                 "audio_dir": os.path.join(root, "songs"),
@@ -459,12 +465,173 @@ def test_library_extras(root, music, paths):
     other.close()
 
 
+def test_ffmpeg_and_fallback(root):
+    """تصليح 1.1.1: يوتيوب DASH من غير progressive — خيارات الدمج
+    ظاهرة قبل ffmpeg، فيديو 360 احتياطي من android_vr، تنزيل أداة
+    الدمج مرة واحدة، وسجل أخطاء. كله بمحاكاة من غير نت."""
+    from sona import applog, downloader
+
+    dash = {"title": "فيديو DASH", "extractor_key": "Youtube", "formats": [
+        {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc",
+         "acodec": "none", "url": "u137", "filesize": 80 * 1048576},
+        {"format_id": "136", "ext": "mp4", "height": 720, "vcodec": "avc",
+         "acodec": "none", "url": "u136", "filesize": 40 * 1048576},
+        {"format_id": "140", "ext": "m4a", "vcodec": "none",
+         "acodec": "mp4a", "abr": 128, "url": "u140",
+         "filesize": 3 * 1048576},
+    ]}
+    opts = downloader.format_options(dash, have_ffmpeg=False)
+    check("dash-only: merge qualities shown before ffmpeg download",
+          [o["height"] for o in opts if o["kind"] == "video_merge"]
+          == [1080, 720]
+          and all(o["needs_ffmpeg"] for o in opts
+                  if o["kind"] in ("video_merge", "mp3")))
+    check("dash-only: audio still offered without ffmpeg",
+          any(o["kind"] == "audio" and not o["needs_ffmpeg"]
+              for o in opts))
+
+    # جلب معلومات يوتيوب من غير progressive -> عميل android_vr الاحتياطي
+    calls = []
+
+    class DashYDL:
+        def __init__(self, opts):
+            self.opts = opts
+            calls.append(opts)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def extract_info(self, url, download=True):
+            client = ((self.opts.get("extractor_args") or {})
+                      .get("youtube") or {}).get("player_client")
+            if client == ["android_vr"]:
+                return {"formats": [
+                    {"format_id": "18", "ext": "mp4", "height": 360,
+                     "vcodec": "avc", "acodec": "mp4a", "url": "u18",
+                     "filesize": 12 * 1048576}]}
+            return {"id": "d1", "title": "فيديو DASH", "channel": "قناة",
+                    "duration": 300, "thumbnail": "", "webpage_url": url,
+                    "extractor_key": "Youtube",
+                    "formats": dash["formats"]}
+
+    fetched = downloader.fetch_info("https://youtu.be/d1",
+                                    ydl_factory=DashYDL)
+    check("youtube dash fetch also asks android_vr fallback",
+          len(calls) == 2
+          and any(f.get("format_id") == "18" for f in fetched["formats"]))
+    opts2 = downloader.format_options(fetched, have_ffmpeg=False)
+    fallback = [o for o in opts2 if o["kind"] == "video"]
+    check("360p progressive fallback offered without ffmpeg",
+          len(fallback) == 1 and fallback[0]["height"] == 360
+          and fallback[0]["ext"] == "mp4"
+          and not fallback[0]["needs_ffmpeg"]
+          and fallback[0]["client"] == "android_vr")
+    ydl_opts = downloader.build_ydl_opts(
+        fallback[0], {"video_dir": os.path.join(root, "v360")})
+    check("fallback download requests same android_vr client",
+          ydl_opts["extractor_args"]["youtube"]["player_client"]
+          == ["android_vr"])
+
+    # موقع غير يوتيوب: مفيش عميل إضافي
+    calls.clear()
+
+    class OtherYDL(DashYDL):
+        def extract_info(self, url, download=True):
+            return {"id": "o1", "title": "موقع تاني", "channel": "",
+                    "duration": 10, "thumbnail": "", "webpage_url": url,
+                    "extractor_key": "Generic",
+                    "formats": dash["formats"]}
+
+    downloader.fetch_info("https://example.com/video", ydl_factory=OtherYDL)
+    check("non-youtube fetch does not use android_vr", len(calls) == 1)
+
+    # اكتشاف ffmpeg المحلي جوه بيانات البرنامج
+    data = os.path.join(root, "appdata")
+    ff_dir = downloader.local_ffmpeg_dir(data)
+    os.makedirs(ff_dir, exist_ok=True)
+    check("local ffmpeg missing before download",
+          downloader.local_ffmpeg_path(data) is None)
+    dummy = os.path.join(ff_dir, "ffmpeg.exe")
+    with open(dummy, "wb") as f:
+        f.write(b"fake")
+    check("local ffmpeg discovered in app data",
+          downloader.local_ffmpeg_path(data) == dummy
+          and downloader.ffmpeg_path(data) == dummy
+          and downloader.ffmpeg_available(data))
+
+    # تنزيل أداة الدمج بمحاكاة: نت وفك ضغط وتشغيل -version
+    class FakeResponse:
+        headers = {"Content-Length": str(2 * 1048576)}
+        def __init__(self):
+            self.left = 2 * 1048576
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self, n):
+            take = min(n, self.left)
+            self.left -= take
+            return b"x" * take
+
+    def fake_extract(archive, dest):
+        bin_dir = os.path.join(dest, "ffmpeg-9.1-essentials_build", "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        for name in ("ffmpeg.exe", "ffprobe.exe"):
+            with open(os.path.join(bin_dir, name), "wb") as f:
+                f.write(b"fake-exe")
+
+    class FakeResult:
+        returncode = 0
+        stdout = "ffmpeg version 9.1 Copyright"
+        stderr = ""
+
+    progress = []
+    data2 = os.path.join(root, "appdata2")
+    path = downloader.download_ffmpeg(
+        progress_hook=lambda pct, text: progress.append(pct),
+        data_dir=data2, opener=lambda req, timeout=0: FakeResponse(),
+        extract_fn=fake_extract, runner=lambda *a, **k: FakeResult())
+    check("ffmpeg download mocked installs and verifies",
+          os.path.isfile(path)
+          and path == os.path.join(downloader.local_ffmpeg_dir(data2),
+                                   "ffmpeg.exe")
+          and os.path.isfile(os.path.join(os.path.dirname(path),
+                                          "ffprobe.exe"))
+          and progress and progress[-1] == 100
+          and downloader.ffmpeg_available(data2))
+
+    # فشل تنزيل الأداة: رسالة عربي واضحة ومفيش ملف نص كمّل
+    def dead_opener(req, timeout=0):
+        raise OSError("no network")
+
+    data3 = os.path.join(root, "appdata3")
+    try:
+        downloader.download_ffmpeg(data_dir=data3, opener=dead_opener)
+        failed_clean = False
+    except downloader.FfmpegDownloadError as exc:
+        failed_clean = "أداة الدمج" in str(exc) and "360" in str(exc)
+    check("ffmpeg download failure is clear Arabic, nothing half-installed",
+          failed_clean and downloader.local_ffmpeg_path(data3) is None)
+
+    # سجل الأخطاء
+    try:
+        raise RuntimeError("كراش تجريبي")
+    except RuntimeError:
+        import sys as _sys
+        log_file = applog.log_exception(*_sys.exc_info(), data_dir=data)
+    with open(log_file, encoding="utf-8") as f:
+        log_text = f.read()
+    check("error log written with traceback",
+          "كراش تجريبي" in log_text and "RuntimeError" in log_text)
+
+
 def main():
     root = tempfile.mkdtemp(prefix="sona-test-")
     try:
         music, paths = test_library(root)
         test_lyrics(music, paths)
         test_downloader(root)
+        test_ffmpeg_and_fallback(root)
         test_library_extras(root, music, paths)
         test_queue()
         test_updater()
